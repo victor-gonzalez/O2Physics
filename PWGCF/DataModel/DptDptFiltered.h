@@ -8,6 +8,11 @@
 // In applying this license CERN does not waive the privileges and immunities
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
+
+/// \file DptDptFiltered.h
+/// \brief collisions and tracks filtered data model
+/// \author victor.gonzalez.sebastian@gmail.com
+
 #ifndef PWGCF_DATAMODEL_DPTDPTFILTERED_H_
 #define PWGCF_DATAMODEL_DPTDPTFILTERED_H_
 
@@ -111,6 +116,26 @@ DECLARE_SOA_TABLE(DptDptCFGenTracksInfo, "AOD", "SCANDGENTRCKINF", //! The addit
                   dptdptfilter::TrackacceptedId,
                   dptdptfilter::Sign<dptdptfilter::TrackacceptedId>,
                   dptdptfilter::PartID<dptdptfilter::TrackacceptedId>);
+
+/* Systematic variants in a single pass: the accepted variants, and the class and identity in each
+   of them, passed to the consumers in one 64-bit word per collision and per track or generated
+   particle. The layouts are the ones of CollisionWord and TrackWord in PWGCF/Core/cutVariants.h.
+   The generator level uses the same words, so the consumers handle both levels the same way: the
+   generated collision word carries the default and the collision-only variants; the particle word
+   carries the generator-level identification as the default species. */
+namespace dptdptfilter
+{
+DECLARE_SOA_COLUMN(CollisionWord, collisionWord, uint64_t); //! Accepted variants and the class in each of them
+DECLARE_SOA_COLUMN(TrackWord, trackWord, uint64_t);         //! Track species and acceptance in every variant
+} // namespace dptdptfilter
+DECLARE_SOA_TABLE(DptDptCFCollisionWords, "AOD", "DPTDPTCFCOLLWRD", //! The collision word, Collisions joinable table
+                  dptdptfilter::CollisionWord);
+DECLARE_SOA_TABLE(DptDptCFGenCollisionWords, "AOD", "DPTGENCFCOLLWRD", //! The collision word, McCollisions joinable table
+                  dptdptfilter::CollisionWord);
+DECLARE_SOA_TABLE(DptDptCFTrackWords, "AOD", "DPTDPTCFTRKWRD", //! The track word, Tracks joinable table
+                  dptdptfilter::TrackWord);
+DECLARE_SOA_TABLE(DptDptCFGenTrackWords, "AOD", "DPTGENCFTRKWRD", //! The track word, McParticles joinable table
+                  dptdptfilter::TrackWord);
 } // namespace aod
 } // namespace o2
 
