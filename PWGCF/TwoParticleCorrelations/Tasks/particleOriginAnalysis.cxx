@@ -169,9 +169,11 @@ struct ParticleOriginAnalysis {
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mEtabins", etabins, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mEtamin", etalow, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mEtamax", etaup, false);
-    getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxbins", zvtxbins, false);
+    float zvtxBinWidth = 0.5f;
+    getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZvtxBinWidth", zvtxBinWidth, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxmin", zvtxlow, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxmax", zvtxup, false);
+    zvtxbins = getZvtxNoOfBins(zvtxlow, zvtxup, zvtxBinWidth);
 
     /* self configure the desired species */
     o2::analysis::dptdptfilter::PIDSpeciesSelection pidselector;

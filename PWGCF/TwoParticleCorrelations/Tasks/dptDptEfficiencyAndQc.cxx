@@ -1077,9 +1077,11 @@ struct DptDptEfficiencyAndQc {
     {
       /* the binning */
       getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgOverallMinP", overallminp, false);
-      getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxbins", zvtxbins, false);
+      float zvtxBinWidth = 0.5f;
+      getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZvtxBinWidth", zvtxBinWidth, false);
       getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxmin", zvtxlow, false);
       getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxmax", zvtxup, false);
+      zvtxbins = getZvtxNoOfBins(zvtxlow, zvtxup, zvtxBinWidth);
       getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mPTbins", ptbins, false);
       getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mPTmin", ptlow, false);
       getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mPTmax", ptup, false);
