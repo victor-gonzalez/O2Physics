@@ -51,9 +51,13 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <ios>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -117,38 +121,8 @@ enum BeforeAfter {
 static const std::vector<std::string> beforeAfterName = {"before", "before outliers exclusion", ""};
 static const std::vector<std::string> beforeAfterSuffix = {"B", "BO", "A"};
 
-/* helpers for the multiplicity axes definition */
-static constexpr float MultiplicityUpperLimitBase[11][8] = {
-  /* T0A, T0C, T0M, V0A, V0C, V0M, tracks, PV contr. tracks */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* no system */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* pp Run2 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* pPb Run2 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* Pbp Run2 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* PbPb Run2 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* XeXe Run2 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* pp Run3 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* PbPb Run3 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* NeNe Run3 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* OO Run3 */
-  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f}    /* pO Run3 */
-};
-
-/* helpers for the multiplicity/centrality correlations exclusion formulae */
-static const std::string multiplicityCentralityCorrelationsFormulaBase[11][1] = { // NOLINT
-  /* no system */ {""},
-  /* pp Run2   */ {""},
-  /* pPb Run2  */ {""},
-  /* Pbp Run2  */ {""},
-  /* PbPb Run2 */ {""},
-  /* XeXe Run2 */ {""},
-  /* pp Run3   */ {""},
-  /* PbPb Run3 */ {""},
-  /* NeNe Run3 */ {"((221.987-0.706581*[CT0C]+0.00906828*[CT0C]*[CT0C]-23.5275*sqrt([CT0C])-2.5*(38.5823+2.00054*[CT0C]+0.0125088*[CT0C]*[CT0C]-8.47825*sqrt([CT0C])-0.273493*[CT0C]*sqrt([CT0C])))<=[MNGLTRK])&&((-0.0729502+0.79403*[MNPVC]+5.0*(0.032005+0.00372503*[MNPVC]-7.18977e-06*[MNPVC]*[MNPVC]+0.412714*sqrt([MNPVC])))>[MNGLTRK])&&((-0.0729502+0.79403*[MNPVC]-5.0*(0.032005+0.00372503*[MNPVC]-7.18977e-06*[MNPVC]*[MNPVC]+0.412714*sqrt([MNPVC])))<=[MNGLTRK])"},
-  /* OO Run3   */ {"((180.584-0.211625*[CT0C]+0.00568101*[CT0C]*[CT0C]-20.9838*sqrt([CT0C])-2.5*(32.665+1.67341*[CT0C]+0.0113878*[CT0C]*[CT0C]-6.83271*sqrt([CT0C])-0.239428*[CT0C]*sqrt([CT0C])))<=[MNGLTRK])&&((-0.0533229+0.79235*[MNPVC]+5.0*(0.031512+0.0045874*[MNPVC]-1.06374e-05*[MNPVC]*[MNPVC]+0.407526*sqrt([MNPVC])))>[MNGLTRK])&&((-0.0533229+0.79235*[MNPVC]-5.0*(0.031512+0.0045874*[MNPVC]-1.06374e-05*[MNPVC]*[MNPVC]+0.407526*sqrt([MNPVC])))<=[MNGLTRK])"},
-  /* pO Run3   */ {""}};
-
 /* helpers for the system type assignment */
-static const std::string periodsOnSystemType[11][1] = { // NOLINT
+static const std::string periodsOnSystemType[dptdptfilter::NoOfSystemTypes][1] = { // NOLINT
   /* no system */ {""},
   /* pp Run2   */ {""},
   /* pPb Run2  */ {""},
@@ -558,27 +532,10 @@ struct DptDptFilter {
     Configurable<std::string> suffix{"suffix", "", "Dataset period suffix for metadata discrimination"};
   } cfginputfile;
   Configurable<bool> cfgFullDerivedData{"cfgFullDerivedData", false, "Produce the full derived data for external storage. Default false"};
-  Configurable<std::string> cfgCentMultEstimator{"cfgCentMultEstimator", "V0M", "Centrality/multiplicity estimator detector: V0M,CL0,CL1,FV0A,FT0M,FT0A,FT0C,NTPV,NOCM: none. Default V0M"};
 
-  struct : ConfigurableGroup {
-    std::string prefix = "cfgEventSelection";
-    Configurable<bool> fillQc{"fillQc", false, "Fill the quality control histograms. Default: false"};
-    Configurable<int64_t> minOrbit{"minOrbit", -1, "Lowest orbit to track"};
-    Configurable<int64_t> maxOrbit{"maxOrbit", INT64_MAX, "Highest orbit to track"};
-    Configurable<std::string> rctSource{"rctSource", "None", "RCT selection source: None,CBT,CBT_hadronPID,CBT_electronPID,CBT_calo,CBT_muon,CBT_muon_glo. Default: None"};
-#define SYSTEMNAME(sysid) systemExternalNamesMap.at(sysid).data()
-#define MULTSRCNAME(msrcid) multiplicitySourceConfigNamesMap.at(msrcid).data()
-    Configurable<LabeledArray<float>> multiplicityUpperLimit{"multiplicityUpperLimit", {MultiplicityUpperLimitBase[0], 11, 8, {SYSTEMNAME(0), SYSTEMNAME(1), SYSTEMNAME(2), SYSTEMNAME(3), SYSTEMNAME(4), SYSTEMNAME(5), SYSTEMNAME(6), SYSTEMNAME(7), SYSTEMNAME(8), SYSTEMNAME(9), SYSTEMNAME(10)}, {MULTSRCNAME(0), MULTSRCNAME(1), MULTSRCNAME(2), MULTSRCNAME(3), MULTSRCNAME(4), MULTSRCNAME(5), MULTSRCNAME(6), MULTSRCNAME(7)}}, "Upper limits for the multiplicity observables"};
-    Configurable<LabeledArray<std::string>> multiplicitiesExclusionFormula{"multiplicitiesExclusionFormula", {multiplicityCentralityCorrelationsFormulaBase[0], 11, 1, {SYSTEMNAME(0), SYSTEMNAME(1), SYSTEMNAME(2), SYSTEMNAME(3), SYSTEMNAME(4), SYSTEMNAME(5), SYSTEMNAME(6), SYSTEMNAME(7), SYSTEMNAME(8), SYSTEMNAME(9), SYSTEMNAME(10)}, {"Exclusion formula"}}, "Formula for excluding outliers of the multiplicities correlations. Use any parameter from centMultCorrelationsParamsMap"};
-    Configurable<std::string> triggSel{"triggSel", "mb+nocollintrstd+nocollinrofstd+nosamebunchpup+isvtxitstpc+gooditslayerall", "Trigger selection: check \'triggerSelectionBitsMap\' for options. Default: mb+nocollintrstd+nocollinrofstd+nosamebunchpup+isvtxitstpc+gooditslayerall"};
-    struct : ConfigurableGroup {
-      std::string prefix = "cfgEventSelection.occupancySelection";
-      Configurable<std::string> occupancyEstimation{"occupancyEstimation", "None", "Occupancy estimation: None, Tracks, FT0C. Default None"};
-      Configurable<float> minOccupancy{"minOccupancy", 0.0f, "Minimum allowed occupancy. Depends on the occupancy estimation"};
-      Configurable<float> maxOccupancy{"maxOccupancy", 1e6f, "Maximum allowed occupancy. Depends on the occupancy estimation"};
-    } occupancySelection;
-  } cfgEventSelection;
-  Configurable<LabeledArray<std::string>> cfgSystemForPeriod{"cfgSystemForPeriod", {periodsOnSystemType[0], 11, 1, {SYSTEMNAME(0), SYSTEMNAME(1), SYSTEMNAME(2), SYSTEMNAME(3), SYSTEMNAME(4), SYSTEMNAME(5), SYSTEMNAME(6), SYSTEMNAME(7), SYSTEMNAME(8), SYSTEMNAME(9), SYSTEMNAME(10)}, {"Periods separated by commas"}}, "List of periods associated to each system type"};
+  /* the event selection, with the cuts with systematic variants: the centrality/multiplicity estimator and the z vertex range */
+  dptdptfilter::DptDptEventSelection cfgEventSelection;
+  Configurable<LabeledArray<std::string>> cfgSystemForPeriod{"cfgSystemForPeriod", {periodsOnSystemType[0], dptdptfilter::NoOfSystemTypes, 1, dptdptfilter::getSystemExternalNames(), {"Periods separated by commas"}}, "List of periods associated to each system type"};
   Configurable<std::string> cfgDataType{"cfgDataType", "data", "Data type: data, datanoevsel, MC, FastMC, OnTheFlyMC. Default data"};
   Configurable<std::string> cfgCentSpec{"cfgCentSpec", "00-10,10-20,20-30,30-40,40-50,50-60,60-70,70-80", "Centrality/multiplicity ranges in min-max separated by commas"};
   Configurable<float> cfgOverallMinP{"cfgOverallMinP", 0.0f, "The overall minimum momentum for the analysis. Default: 0.0"};
@@ -591,18 +548,24 @@ struct DptDptFilter {
     Configurable<std::string> negativeUpCut{"negativeUpCut", "pi/9 - (0.0787/x - 0.0236)", "The upper cut function for negative tracks"};
   } cfgTpcExclusion;
   Configurable<o2::analysis::DptDptBinningCuts> cfgBinning{"cfgBinning",
-                                                           {.mZVtxbins = 28, .mZVtxmin = -7.0, .mZVtxmax = 7.0, .mPTbins = 18, .mPTmin = 0.2, .mPTmax = 2.0, .mEtabins = 16, .mEtamin = -0.8, .mEtamax = 0.8, .mPhibins = 72, .mPhibinshift = 0.5},
-                                                           "triplets - nbins, min, max - for z_vtx, pT, eta and phi, binning plus bin fraction of phi origin shift"};
+                                                           {.mZvtxBinWidth = 0.5, .mZVtxmin = -7.0, .mZVtxmax = 7.0, .mPTbins = 18, .mPTmin = 0.2, .mPTmax = 2.0, .mEtabins = 16, .mEtamin = -0.8, .mEtamax = 0.8, .mPhibins = 72, .mPhibinshift = 0.5},
+                                                           "z_vtx bin width, min, max, triplets - nbins, min, max - for pT, eta and phi, binning plus bin fraction of phi origin shift"};
   Configurable<bool> cfgTraceCollId0{"cfgTraceCollId0", false, "Trace particles in collisions id 0. Default false"};
 
   OutputObj<TList> fOutput{"DptDptFilterCollisionsInfo", OutputObjHandlingPolicy::AnalysisObject};
 
   Produces<aod::DptDptCFAcceptedCollisions> acceptedcollisions;
   Produces<aod::DptDptCFCollisionsInfo> collisionsinfo;
+  Produces<aod::DptDptCFCollisionWords> collisionwords;
   Produces<aod::DptDptCFAcceptedTrueCollisions> acceptedtrueevents;
   Produces<aod::DptDptCFGenCollisionsInfo> gencollisionsinfo;
 
   Multiplicity multiplicity;
+  std::vector<dptdptfilter::CentMultEstimatorType> centMultEstimators;      ///< the estimator of each value of the centrality/multiplicity estimator cut, default first
+  std::vector<dptdptfilter::ZvtxRange> zvtxRanges;                          ///< the range of each value of the z vertex range cut, default first
+  bool excludeZvtxZero = false;                                             ///< exclude the z vertex position zero: tracks are selected on only one side of the TPC central membrane
+  std::unique_ptr<dptdptfilter::CentMultClasses> centMultClasses = nullptr; ///< the centrality/multiplicity classes of cfgCentSpec, shared by every estimator
+  TH2F* fhVariantClass = nullptr;                                           ///< accepted collisions per variant and class, from the collision word
   std::string otfGenerator;
   Service<o2::ccdb::BasicCCDBManager> ccdb{};
   bool storedCcdbInfo = false;
@@ -624,18 +587,22 @@ struct DptDptFilter {
     etabins = cfgBinning->mEtabins;
     etalow = cfgBinning->mEtamin;
     etaup = cfgBinning->mEtamax;
-    zvtxbins = cfgBinning->mZVtxbins;
     zvtxlow = cfgBinning->mZVtxmin;
     zvtxup = cfgBinning->mZVtxmax;
-    /* the track types and combinations */
-    /* the centrality/multiplicity estimation */
-    if (doprocessWithoutCent || doprocessWithoutCentDetectorLevel || doprocessWithoutCentGeneratorLevel) {
-      fCentMultEstimator = CentMultNOCM;
-    } else if (doprocessOnTheFlyGeneratorLevel) {
-      fCentMultEstimator = CentMultFV0A;
-    } else {
-      fCentMultEstimator = getCentMultEstimator(cfgCentMultEstimator.value.c_str());
-    }
+    zvtxbins = getZvtxNoOfBins(zvtxlow, zvtxup, cfgBinning->mZvtxBinWidth);
+    /* the event selection cuts with systematic variants: register them and assign the variant indexes */
+    o2::analysis::cutvariants::setupCuts([](auto& cut) { return cut.configured(); }, cfgEventSelection);
+    o2::analysis::cutvariants::CutRegistry::print();
+    /* the centrality/multiplicity estimators */
+    centMultEstimators = getCentMultEstimators(cfgEventSelection.centMultEstimator);
+    checkCentMultEstimatorsForProcesses();
+    /* the z vertex ranges, which are not the z vertex binning */
+    zvtxRanges = getZvtxRanges(cfgEventSelection.zvtxRange);
+    checkZvtxRangesOnBinning(zvtxRanges, zvtxlow, zvtxup, cfgBinning->mZvtxBinWidth);
+    /* the z vertex position zero is excluded when the tracks are selected on only one side of the TPC central membrane */
+    getTaskOptionValue(initContext, "dpt-dpt-filter-tracks", "cfgOnlyInOneSide", excludeZvtxZero, false);
+    /* the centrality/multiplicity classes, shared by every estimator */
+    centMultClasses = std::make_unique<CentMultClasses>(cfgCentSpec.value);
     /* RCT information usage */
     if (cfgEventSelection.rctSource.value == "None") {
       useRctInformation = false;
@@ -708,11 +675,11 @@ struct DptDptFilter {
 #define DPTDPTFWMULTIPLICITYAXIS(est) 1000, 0.0f, cfgEventSelection.multiplicityUpperLimit->getData()[fSystem][est]
 #define DPTDPTMULTIPLICITYAXIS(est) cfgEventSelection.multiplicityUpperLimit->getData()[fSystem][est] + 1, 0.0f, cfgEventSelection.multiplicityUpperLimit->getData()[fSystem][est] + 1.0f
 
-      std::string_view multestimator = getCentMultEstimatorName(fCentMultEstimator);
+      std::string_view multestimator = getCentMultEstimatorName(defaultCentMultEstimator());
       fhCentMultB = new TH1F("CentralityB", "Centrality before cut; centrality (%)", DPTDPTCENTRALITYAXIS);
       fhCentMultA = new TH1F("CentralityA", "Centrality; centrality (%)", DPTDPTCENTRALITYAXIS);
-      fhMultB = new TH1F("MultB", TString::Format("%s Multiplicity before cut;%s Multiplicity;Collisions", multestimator.data(), multestimator.data()), DPTDPTFWMULTIPLICITYAXIS(estimatorMultiplicitySourceMap.at(fCentMultEstimator)));
-      fhMultA = new TH1F("MultA", TString::Format("%s Multiplicity;%s Multiplicity;Collisions", multestimator.data(), multestimator.data()), DPTDPTFWMULTIPLICITYAXIS(estimatorMultiplicitySourceMap.at(fCentMultEstimator)));
+      fhMultB = new TH1F("MultB", TString::Format("%s Multiplicity before cut;%s Multiplicity;Collisions", multestimator.data(), multestimator.data()), DPTDPTFWMULTIPLICITYAXIS(estimatorMultiplicitySourceMap.at(defaultCentMultEstimator())));
+      fhMultA = new TH1F("MultA", TString::Format("%s Multiplicity;%s Multiplicity;Collisions", multestimator.data(), multestimator.data()), DPTDPTFWMULTIPLICITYAXIS(estimatorMultiplicitySourceMap.at(defaultCentMultEstimator())));
 
       if (cfgEventSelection.fillQc) {
         /* the quality control histograms */
@@ -737,6 +704,9 @@ struct DptDptFilter {
         }
       }
 
+      /* accepted collisions per variant and class, filled from the collision word */
+      fhVariantClass = createVariantClassHistogram();
+
       /* add the hstograms to the output list */
       fOutputList->Add(fhEventSelection);
       fOutputList->Add(fhTriggerSelection);
@@ -747,6 +717,7 @@ struct DptDptFilter {
       fOutputList->Add(fhMultA);
       fOutputList->Add(fhVertexZB);
       fOutputList->Add(fhVertexZA);
+      fOutputList->Add(fhVariantClass);
       if (cfgEventSelection.fillQc) {
         for (int i = 0; i < BeforeAfterNOOFTIMES; ++i) {
           /* the quality control histograms */
@@ -797,6 +768,61 @@ struct DptDptFilter {
     ccdb->setCaching(true);
     ccdb->setLocalObjectValidityChecking();
   }
+
+  /// \brief The default centrality/multiplicity estimator: the default value of the centrality/multiplicity estimator cut
+  dptdptfilter::CentMultEstimatorType defaultCentMultEstimator() const { return centMultEstimators[0]; }
+
+  /// \brief The default z vertex range: the default value of the z vertex range cut
+  dptdptfilter::ZvtxRange const& defaultZvtxRange() const { return zvtxRanges[0]; }
+
+  /// \brief Checks that the centrality/multiplicity estimators are the ones the enabled process functions can use
+  void checkCentMultEstimatorsForProcesses() const
+  {
+    using namespace dptdptfilter;
+    auto checkFamily = [&](CentMultEstimatorFamily family, const char* tables) {
+      for (std::size_t k = 0; k < centMultEstimators.size(); ++k) {
+        if (getCentMultEstimatorFamily(centMultEstimators[k]) != family) {
+          LOGF(fatal, "Cut %s: estimator '%s' cannot be used with the enabled process function, which has %s", CentMultEstimatorCutName, cfgEventSelection.centMultEstimator[k], tables);
+        }
+      }
+    };
+    if (doprocessWithCent || doprocessWithCentDetectorLevel || doprocessWithCentGeneratorLevel) {
+      checkFamily(CentMultRun3Family, "Run 3 centrality information");
+    }
+    if (doprocessWithRun2Cent || doprocessWithRun2CentDetectorLevel || doprocessWithRun2CentGeneratorLevel) {
+      checkFamily(CentMultRun12Family, "Run 1/2 centrality information");
+    }
+    if (doprocessWithoutCent || doprocessWithoutCentDetectorLevel || doprocessWithoutCentWithoutEvSelDetectorLevel || doprocessWithoutCentGeneratorLevel) {
+      checkFamily(CentMultNoFamily, "no centrality information: only NOCM, without variants");
+    }
+    if ((doprocessOnTheFlyGeneratorLevel || doprocessVertexGenerated) && cfgEventSelection.centMultEstimator.hasVariants()) {
+      LOGF(fatal, "Cut %s: estimator variants are not supported at generator level without reconstructed collisions", CentMultEstimatorCutName);
+    }
+  }
+
+  /// \brief The histogram of the accepted collisions per variant and centrality/multiplicity class
+  TH2F* createVariantClassHistogram() const
+  {
+    using o2::analysis::cutvariants::CutRegistry;
+    int nVariants = CutRegistry::nVariants();
+    int nClasses = centMultClasses->size();
+    TH2F* histogram = new TH2F("VariantClass", "Accepted collisions per variant and class;variant;class;collisions", nVariants, -0.5f, nVariants - 0.5f, nClasses, -0.5f, nClasses - 0.5f);
+    for (int v = 0; v < nVariants; ++v) {
+      histogram->GetXaxis()->SetBinLabel(v + 1, CutRegistry::variantTag(v).c_str());
+    }
+    for (int c = 0; c < nClasses; ++c) {
+      histogram->GetYaxis()->SetBinLabel(c + 1, TString::Format("%g-%g", centMultClasses->min[c], centMultClasses->max[c]).Data());
+    }
+    return histogram;
+  }
+
+  /// \brief The collision word: the variants in which the collision is accepted and its class with each estimator
+  /// \param commonSelected whether the collision passed the event selection criteria shared by every variant
+  template <typename CollisionObject>
+  uint64_t collisionWord(CollisionObject const& collision, bool commonSelected) const;
+
+  /// \brief Fills the accepted collisions per variant and centrality/multiplicity class from the collision word
+  void fillVariantClassHistogram(uint64_t collisionWord) const;
 
   void getCCDBInformation()
   {
@@ -882,7 +908,7 @@ void DptDptFilter::processReconstructed(CollisionObject const& collision, Tracks
 
   LOGF(DPTDPTFILTERLOGCOLLISIONS, "DptDptFilterTask::processReconstructed(). New collision with %d tracks", ftracks.size());
 
-  float mult = extractMultiplicity(collision, fCentMultEstimator);
+  float mult = extractMultiplicity(collision, defaultCentMultEstimator());
   static const int32_t nBCsPerOrbit = o2::constants::lhc::LHCMaxBunches;
 
   fhCentMultB->Fill(tentativecentmult);
@@ -893,7 +919,13 @@ void DptDptFilter::processReconstructed(CollisionObject const& collision, Tracks
   int64_t orbit = collision.template bc_as<aod::BCsWithTimestamps>().globalBC() / nBCsPerOrbit;
   bool withinOrbitOfInterest = (cfgEventSelection.minOrbit <= orbit) && (orbit < cfgEventSelection.maxOrbit);
   storeMultiplicitiesAndCentralities(collision, ftracks);
-  if (withinOrbitOfInterest && isEventSelected(collision, centormult)) {
+  bool commonSelected = false;
+  bool selected = false;
+  if (withinOrbitOfInterest) {
+    commonSelected = isEventCommonSelected(collision);
+    selected = isEventSelected(collision, commonSelected, defaultCentMultEstimator(), defaultZvtxRange(), excludeZvtxZero, centormult);
+  }
+  if (selected) {
     acceptedevent = true;
     fhCentMultA->Fill(centormult);
     fhMultA->Fill(mult);
@@ -908,6 +940,12 @@ void DptDptFilter::processReconstructed(CollisionObject const& collision, Tracks
       /* the tracks are done at a different level */
       collisionsinfo(static_cast<uint8_t>(false), 105.0);
     }
+  }
+  if (!fullDerivedData) {
+    /* one row per collision: the joinable collision word */
+    uint64_t word = collisionWord(collision, commonSelected);
+    collisionwords(word);
+    fillVariantClassHistogram(word);
   }
   /* report the trigger and event selection */
   for (int iflag = 0; iflag < TriggSelNOOFTRIGGERS; ++iflag) {
@@ -975,39 +1013,75 @@ void DptDptFilter::processReconstructed(CollisionObject const& collision, Tracks
   }
 }
 
+template <typename CollisionObject>
+uint64_t DptDptFilter::collisionWord(CollisionObject const& collision, bool commonSelected) const
+{
+  using namespace dptdptfilter;
+  using namespace o2::analysis::cutvariants;
+
+  if (!commonSelected) {
+    return 0;
+  }
+  /* the class of the collision with the estimator of each value of the estimator cut: 0 outside every class */
+  std::array<int, CutRegistry::MaxVariants / CutRegistry::FieldBits> classCodes{};
+  uint64_t centMultEstimatorMask = cfgEventSelection.centMultEstimator.evaluateIndex([&](std::size_t k) {
+    float centmult = getCentMultPercentile(collision, centMultEstimators[k]);
+    classCodes[k] = isCentMultPercentileValid(centmult) ? centMultClasses->classCode(centmult) : 0;
+    return classCodes[k] != 0;
+  });
+  uint64_t zvtxRangeMask = cfgEventSelection.zvtxRange.evaluateIndex([&](std::size_t k) {
+    return isZvtxInRange(collision.posZ(), zvtxRanges[k], excludeZvtxZero);
+  });
+  uint64_t variantMask = CutRegistry::collisionVariants({cfgEventSelection.centMultEstimator.tag(centMultEstimatorMask), cfgEventSelection.zvtxRange.tag(zvtxRangeMask)});
+  return CollisionWord::encode(variantMask, classCodes);
+}
+
+void DptDptFilter::fillVariantClassHistogram(uint64_t collisionWord) const
+{
+  using o2::analysis::cutvariants::CollisionWord;
+
+  if (fhVariantClass == nullptr) {
+    return;
+  }
+  for (uint64_t bits = CollisionWord::variantMask(collisionWord); bits != 0; bits &= bits - 1) {
+    int variant = std::countr_zero(bits);
+    fhVariantClass->Fill(variant, CollisionWord::classCode(collisionWord, variant) - 1);
+  }
+}
+
 void DptDptFilter::processWithCent(aod::CollisionEvSelCent const& collision, DptDptFullTracks const& ftracks, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, getCentMultPercentile(collision));
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 void DptDptFilter::processWithRun2Cent(aod::CollisionEvSelRun2Cent const& collision, DptDptFullTracks const& ftracks, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, getCentMultPercentile(collision));
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 void DptDptFilter::processWithoutCent(aod::CollisionEvSel const& collision, DptDptFullTracks const& ftracks, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, 50.0);
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 void DptDptFilter::processWithCentDetectorLevel(aod::CollisionEvSelCent const& collision, DptDptFullTracksDetLevel const& ftracks, aod::McParticles const&, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, getCentMultPercentile(collision));
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 void DptDptFilter::processWithRun2CentDetectorLevel(aod::CollisionEvSelRun2Cent const& collision, DptDptFullTracksDetLevel const& ftracks, aod::McParticles const&, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, getCentMultPercentile(collision));
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 void DptDptFilter::processWithoutCentDetectorLevel(aod::CollisionEvSel const& collision, DptDptFullTracksDetLevel const& ftracks, aod::McParticles const&, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, 50.0);
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 void DptDptFilter::processWithoutCentWithoutEvSelDetectorLevel(soa::Join<aod::Collisions, aod::Mults>::iterator const& collision, DptDptFullTracksDetLevel const& ftracks, aod::McParticles const&, aod::BCsWithTimestamps const&)
 {
-  processReconstructed(collision, ftracks, 50.0);
+  processReconstructed(collision, ftracks, getCentMultPercentile(collision, defaultCentMultEstimator()));
 }
 
 template <typename CollisionObject, typename ParticlesList>
@@ -1016,7 +1090,7 @@ bool DptDptFilter::processGenerated(CollisionObject const& mccollision, Particle
   using namespace dptdptfilter;
 
   uint8_t acceptedevent = static_cast<uint8_t>(false);
-  if (isEventSelected(mccollision, centormult)) {
+  if (isEventSelected(mccollision, defaultCentMultEstimator(), defaultZvtxRange(), excludeZvtxZero, centormult)) {
     acceptedevent = static_cast<uint8_t>(true);
   }
   if (fullDerivedData) {
@@ -1050,7 +1124,7 @@ void DptDptFilter::processGeneratorLevel(aod::McCollision const& mccollision,
         typename AllCollisions::iterator const& collision = allcollisions.iteratorAt(tmpcollision.globalIndex());
         auto collisionTracks = alltracks.sliceBy(perCollision, collision.globalIndex());
         storeMultiplicitiesAndCentralities(collision, collisionTracks);
-        if (isEventSelected(collision, defaultcent)) {
+        if (isEventSelected(collision, defaultCentMultEstimator(), defaultZvtxRange(), excludeZvtxZero, defaultcent)) {
           if (processGenerated(mccollision, mcparticles, defaultcent)) {
             fhTrueVertexZAA->Fill((mccollision.posZ()));
           }
@@ -1101,7 +1175,7 @@ void DptDptFilter::processOnTheFlyGeneratorLevel(aod::McCollision const& mccolli
   float centormult = 50.0f;
   /* ask for configuration */
   getCCDBInformation();
-  if (isEventSelected(mccollision, centormult)) {
+  if (isEventSelected(mccollision, defaultCentMultEstimator(), defaultZvtxRange(), excludeZvtxZero, centormult)) {
     acceptedEvent = true;
     multiplicity.extractMultiplicity(mcparticles);
     fhTrueVertexZA->Fill((mccollision.posZ()));
@@ -1120,7 +1194,7 @@ void DptDptFilter::processVertexGenerated(aod::McCollisions const& mccollisions)
     fhTrueVertexZB->Fill(mccollision.posZ());
     /* we assign a default value */
     float centmult = 50.0f;
-    if (isEventSelected(mccollision, centmult)) {
+    if (isEventSelected(mccollision, defaultCentMultEstimator(), defaultZvtxRange(), excludeZvtxZero, centmult)) {
       fhTrueVertexZA->Fill((mccollision.posZ()));
     }
   }
@@ -1198,9 +1272,11 @@ struct DptDptFilterTracks {
     /* update with the configurable values */
     /* self configure the binning */
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgOverallMinP", overallminp, false);
-    getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxbins", zvtxbins, false);
+    float zvtxBinWidth = 0.5f;
+    getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZvtxBinWidth", zvtxBinWidth, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxmin", zvtxlow, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mZVtxmax", zvtxup, false);
+    zvtxbins = getZvtxNoOfBins(zvtxlow, zvtxup, zvtxBinWidth);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mPTbins", ptbins, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mPTmin", ptlow, false);
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgBinning.mPTmax", ptup, false);

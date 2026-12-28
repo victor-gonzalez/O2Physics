@@ -48,20 +48,20 @@ class EventSelectionCuts
 class DptDptBinningCuts
 {
  public:
-  int mZVtxbins = 28;       ///< the number of z_vtx bins default 28
-  float mZVtxmin = -7.0;    ///< the minimum z_vtx value, default -7.0 cm
-  float mZVtxmax = 7.0;     ///< the maximum z_vtx value, default 7.0 cm
-  int mPTbins = 18;         ///< the number of pT bins, default 18
-  float mPTmin = 0.2;       ///< the minimum pT value, default 0.2 GeV
-  float mPTmax = 2.0;       ///< the maximum pT value, default 2.0 GeV
-  int mEtabins = 16;        ///< the number of eta bins default 16
-  float mEtamin = -0.8;     ///< the minimum eta value, default -0.8
-  float mEtamax = 0.8;      ///< the maximum eta value, default 0.8
-  int mPhibins = 72;        ///< the number of phi bins, default 72
-  float mPhibinshift = 0.5; ///< the shift in the azimuthal origen, defoult 0.5, i.e half a bin
+  float mZvtxBinWidth = 0.5; ///< the z_vtx bin width, default 0.5 cm: the z_vtx ranges determine the number of bins
+  float mZVtxmin = -7.0;     ///< the minimum z_vtx value, default -7.0 cm
+  float mZVtxmax = 7.0;      ///< the maximum z_vtx value, default 7.0 cm
+  int mPTbins = 18;          ///< the number of pT bins, default 18
+  float mPTmin = 0.2;        ///< the minimum pT value, default 0.2 GeV
+  float mPTmax = 2.0;        ///< the maximum pT value, default 2.0 GeV
+  int mEtabins = 16;         ///< the number of eta bins default 16
+  float mEtamin = -0.8;      ///< the minimum eta value, default -0.8
+  float mEtamax = 0.8;       ///< the maximum eta value, default 0.8
+  int mPhibins = 72;         ///< the number of phi bins, default 72
+  float mPhibinshift = 0.5;  ///< the shift in the azimuthal origen, defoult 0.5, i.e half a bin
 
  private:
-  ClassDefNV(DptDptBinningCuts, 1);
+  ClassDefNV(DptDptBinningCuts, 2);
 };
 
 /// \brief Simple class for a generic check within a concrete range of a magnitude

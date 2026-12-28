@@ -630,8 +630,8 @@ struct TwoParticleCorrelations {
   Configurable<std::string> cfgCentSpec{"cfgCentSpec", "00-05,05-10,10-20,20-30,30-40,40-50,50-60,60-70,70-80", "Centrality/multiplicity ranges in min-max separated by commas"};
 
   Configurable<o2::analysis::DptDptBinningCuts> cfgBinning{"cfgBinning",
-                                                           {.mZVtxbins = 28, .mZVtxmin = -7.0, .mZVtxmax = 7.0, .mPTbins = 18, .mPTmin = 0.2, .mPTmax = 2.0, .mEtabins = 16, .mEtamin = -0.8, .mEtamax = 0.8, .mPhibins = 72, .mPhibinshift = 0.5},
-                                                           "triplets - nbins, min, max - for z_vtx, pT, eta and phi, binning plus bin fraction of phi origin shift"};
+                                                           {.mZvtxBinWidth = 0.5, .mZVtxmin = -7.0, .mZVtxmax = 7.0, .mPTbins = 18, .mPTmin = 0.2, .mPTmax = 2.0, .mEtabins = 16, .mEtamin = -0.8, .mEtamax = 0.8, .mPhibins = 72, .mPhibinshift = 0.5},
+                                                           "z_vtx bin width, min, max, triplets - nbins, min, max - for pT, eta and phi, binning plus bin fraction of phi origin shift"};
   struct : ConfigurableGroup {
     Configurable<std::string> cfgCCDBUrl{"cfgCCDBUrl", "http://ccdb-test.cern.ch:8080", "The CCDB url for the input file"};
     Configurable<std::string> cfgCCDBPathName{"cfgCCDBPathName", "", "The CCDB path for the input file. Default \"\", i.e. don't load from CCDB"};
@@ -652,9 +652,15 @@ struct TwoParticleCorrelations {
     etabins = cfgBinning->mEtabins;
     etalow = cfgBinning->mEtamin;
     etaup = cfgBinning->mEtamax;
-    zvtxbins = cfgBinning->mZVtxbins;
     zvtxlow = cfgBinning->mZVtxmin;
     zvtxup = cfgBinning->mZVtxmax;
+    /* the z_vtx range has to be a whole number of bins of the configured width */
+    constexpr float ZvtxBinningTolerance = 1e-4f;
+    float zvtxBinsInRange = (zvtxup - zvtxlow) / cfgBinning->mZvtxBinWidth;
+    if (!(cfgBinning->mZvtxBinWidth > 0.0f) || !(zvtxlow < zvtxup) || std::fabs(zvtxBinsInRange - std::round(zvtxBinsInRange)) > ZvtxBinningTolerance) {
+      LOGF(fatal, "The z vertex range [%.2f, %.2f] is not a whole number of %.2f cm bins", zvtxlow, zvtxup, cfgBinning->mZvtxBinWidth);
+    }
+    zvtxbins = static_cast<int>(std::lround(zvtxBinsInRange));
     phibins = cfgBinning->mPhibins;
     philow = 0.0f;
     phiup = constants::math::TwoPI;

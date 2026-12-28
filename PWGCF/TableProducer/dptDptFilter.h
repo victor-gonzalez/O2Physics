@@ -17,6 +17,7 @@
 #define PWGCF_TABLEPRODUCER_DPTDPTFILTER_H_
 
 #include "PWGCF/Core/AnalysisConfigurableCuts.h"
+#include "PWGCF/Core/cutVariants.h"
 
 #include "Common/CCDB/EventSelectionParams.h"
 #include "Common/CCDB/RCTSelectionFlags.h"
@@ -33,6 +34,8 @@
 #include <CommonConstants/MathConstants.h>
 #include <CommonConstants/PhysicsConstants.h>
 #include <Framework/AnalysisDataModel.h>
+#include <Framework/Array2D.h>
+#include <Framework/Configurable.h>
 #include <Framework/DataTypes.h>
 #include <Framework/Logger.h>
 #include <ReconstructionDataFormats/PID.h>
@@ -42,7 +45,9 @@
 #include <TH1.h>
 #include <TList.h>
 #include <TMCProcess.h>
+#include <TObjArray.h>
 #include <TPDGCode.h>
+#include <TString.h>
 
 #include <sys/types.h>
 
@@ -50,8 +55,10 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <functional>
@@ -523,6 +530,25 @@ int etabins = 16;
 float etalow = -0.8, etaup = 0.8;
 int zvtxbins = 40;
 float zvtxlow = -10.0, zvtxup = 10.0;
+
+/// \brief Relative tolerance, in bins, for a z vertex span to be a whole number of bins
+inline constexpr float ZvtxBinningTolerance = 1e-4f;
+
+/// \brief Whether a z vertex span is a whole number of bins of the given width
+inline bool isWholeNoOfZvtxBins(float zvtxSpan, float zvtxBinWidth)
+{
+  float nbins = zvtxSpan / zvtxBinWidth;
+  return std::fabs(nbins - std::round(nbins)) < ZvtxBinningTolerance;
+}
+
+/// \brief The number of z vertex bins of the given width in the range [zvtxmin, zvtxmax], which has to be a whole number of bins
+inline int getZvtxNoOfBins(float zvtxmin, float zvtxmax, float zvtxBinWidth)
+{
+  if (!(zvtxBinWidth > 0.0f) || !(zvtxmin < zvtxmax) || !isWholeNoOfZvtxBins(zvtxmax - zvtxmin, zvtxBinWidth)) {
+    LOGF(fatal, "The z vertex range [%.2f, %.2f] is not a whole number of %.2f cm bins", zvtxmin, zvtxmax, zvtxBinWidth);
+  }
+  return static_cast<int>(std::lround((zvtxmax - zvtxmin) / zvtxBinWidth));
+}
 int phibins = 72;
 float philow = 0.0f;
 float phiup = constants::math::TwoPI;
@@ -827,7 +853,6 @@ struct DptDptTrackSelection {
 SystemType fSystem = SystemNoSystem;
 MultRunType fLhcRun = MultRunRUN1RUN2;
 DataType fDataType = kData;
-CentMultEstimatorType fCentMultEstimator = CentMultV0M;
 OccupancyEstimationType fOccupancyEstimation = OccupancyNOOCC; /* the occupancy estimator to use */
 
 float fMinOccupancy = 0.0f; /* the minimum allowed occupancy */
@@ -1213,12 +1238,24 @@ inline float extractMultiplicity(CollisionObject const& collision, CentMultEstim
 /// Centrality selection
 //////////////////////////////////////////////////////////////////////////////////
 
-/// \brief Centrality/multiplicity percentile
+/// \brief The centrality/multiplicity percentile assigned to collisions when no estimator is used (CentMultNOCM)
+inline constexpr float CentMultPercentileWithoutEstimator = 50.0f;
+
+/// \brief Centrality/multiplicity percentile of a collision without centrality/multiplicity information:
+/// only with no estimator (CentMultNOCM) the collision gets one
+template <typename CollisionObject>
+  requires(!o2::aod::HasRun2Centrality<CollisionObject> && !o2::aod::HasCentrality<CollisionObject>)
+float getCentMultPercentile(const CollisionObject&, CentMultEstimatorType centMultEstimator)
+{
+  return (centMultEstimator == CentMultNOCM) ? CentMultPercentileWithoutEstimator : 105.0f;
+}
+
+/// \brief Centrality/multiplicity percentile of the collision with the given Run 1/2 estimator
 template <typename CollisionObject>
   requires(o2::aod::HasRun2Centrality<CollisionObject>)
-float getCentMultPercentile(const CollisionObject& collision)
+float getCentMultPercentile(const CollisionObject& collision, CentMultEstimatorType centMultEstimator)
 {
-  switch (fCentMultEstimator) {
+  switch (centMultEstimator) {
     case CentMultV0M:
       return collision.centRun2V0M();
     case CentMultCL0:
@@ -1230,11 +1267,12 @@ float getCentMultPercentile(const CollisionObject& collision)
   }
 }
 
+/// \brief Centrality/multiplicity percentile of the collision with the given Run 3 estimator
 template <typename CollisionObject>
   requires(o2::aod::HasCentrality<CollisionObject>)
-float getCentMultPercentile(const CollisionObject& collision)
+float getCentMultPercentile(const CollisionObject& collision, CentMultEstimatorType centMultEstimator)
 {
-  switch (fCentMultEstimator) {
+  switch (centMultEstimator) {
     case CentMultFV0A:
       return collision.centFV0A();
     case CentMultFT0M:
@@ -1250,12 +1288,18 @@ float getCentMultPercentile(const CollisionObject& collision)
   }
 }
 
+/// \brief Whether a centrality/multiplicity percentile is a valid one
+inline bool isCentMultPercentileValid(float centmult)
+{
+  return (ValidPercentileLowLimit < centmult) && (centmult < ValidPercentileUpLimit);
+}
+
 /// \brief Centrality selection when there is centrality/multiplicity information
 template <typename CollisionObject>
-inline bool centralitySelectionMult(const CollisionObject& collision, float& centmult)
+inline bool centralitySelectionMult(const CollisionObject& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  float mult = getCentMultPercentile(std::move(collision));
-  if (mult < ValidPercentileUpLimit && ValidPercentileLowLimit < mult) {
+  float mult = getCentMultPercentile(collision, centMultEstimator);
+  if (isCentMultPercentileValid(mult)) {
     centmult = mult;
     collisionFlags.set(CollSelCENTRALITYBIT);
     return true;
@@ -1265,24 +1309,20 @@ inline bool centralitySelectionMult(const CollisionObject& collision, float& cen
 
 /// \brief Centrality selection when there is not centrality/multiplicity information
 template <typename CollisionObject>
-inline bool centralitySelectionNoMult(CollisionObject const&, float& centmult)
+inline bool centralitySelectionNoMult(CollisionObject const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  bool centmultsel = false;
-  switch (fCentMultEstimator) {
-    case CentMultNOCM:
-      centmult = 50.0;
-      centmultsel = true;
-      collisionFlags.set(CollSelCENTRALITYBIT);
-      break;
-    default:
-      break;
+  float mult = getCentMultPercentile(collision, centMultEstimator);
+  if (isCentMultPercentileValid(mult)) {
+    centmult = mult;
+    collisionFlags.set(CollSelCENTRALITYBIT);
+    return true;
   }
-  return centmultsel;
+  return false;
 }
 
 /// \brief Centrality selection by default: unknown subscribed collision table
 template <typename CollisionObject>
-inline bool centralitySelection(CollisionObject const&, float&)
+inline bool centralitySelection(CollisionObject const&, CentMultEstimatorType, float&)
 {
   LOGF(fatal, "Centrality selection not implemented for this kind of collisions");
   return true;
@@ -1290,55 +1330,51 @@ inline bool centralitySelection(CollisionObject const&, float&)
 
 /// \brief Centrality selection for reconstructed and detector level collision tables with centrality/multiplicity information
 template <>
-inline bool centralitySelection<aod::CollisionEvSelCent>(aod::CollisionEvSelCent const& collision, float& centmult)
+inline bool centralitySelection<aod::CollisionEvSelCent>(aod::CollisionEvSelCent const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  return centralitySelectionMult(collision, centmult);
+  return centralitySelectionMult(collision, centMultEstimator, centmult);
 }
 
 /// \brief Centrality selection for reconstructed and detector level collision tables with Run 2 centrality/multiplicity information
 template <>
-inline bool centralitySelection<aod::CollisionEvSelRun2Cent>(aod::CollisionEvSelRun2Cent const& collision, float& centmult)
+inline bool centralitySelection<aod::CollisionEvSelRun2Cent>(aod::CollisionEvSelRun2Cent const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  return centralitySelectionMult(collision, centmult);
+  return centralitySelectionMult(collision, centMultEstimator, centmult);
 }
 
 /// \brief Centrality selection for reconstructed and detector level collision tables without centrality/multiplicity information
 template <>
-inline bool centralitySelection<aod::CollisionEvSel>(aod::CollisionEvSel const& collision, float& centmult)
+inline bool centralitySelection<aod::CollisionEvSel>(aod::CollisionEvSel const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  return centralitySelectionNoMult(collision, centmult);
+  return centralitySelectionNoMult(collision, centMultEstimator, centmult);
 }
 
 /// \brief Centrality selection for detector level collision tables without centrality/multiplicity
 template <>
-inline bool centralitySelection<soa::Join<aod::CollisionsEvSel, aod::McCollisionLabels>::iterator>(soa::Join<aod::CollisionsEvSel, aod::McCollisionLabels>::iterator const& collision, float& centmult)
+inline bool centralitySelection<soa::Join<aod::CollisionsEvSel, aod::McCollisionLabels>::iterator>(soa::Join<aod::CollisionsEvSel, aod::McCollisionLabels>::iterator const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  return centralitySelectionNoMult(collision, centmult);
+  return centralitySelectionNoMult(collision, centMultEstimator, centmult);
 }
 
 /// \brief Centrality selection for detector level collision tables with centrality/multiplicity
 template <>
-inline bool centralitySelection<soa::Join<aod::CollisionsEvSelCent, aod::McCollisionLabels>::iterator>(soa::Join<aod::CollisionsEvSelCent, aod::McCollisionLabels>::iterator const& collision, float& centmult)
+inline bool centralitySelection<soa::Join<aod::CollisionsEvSelCent, aod::McCollisionLabels>::iterator>(soa::Join<aod::CollisionsEvSelCent, aod::McCollisionLabels>::iterator const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  return centralitySelectionMult(collision, centmult);
+  return centralitySelectionMult(collision, centMultEstimator, centmult);
 }
 
 /// \brief Centrality selection for detector level collision tables with Run 2 centrality/multiplicity
 template <>
-inline bool centralitySelection<soa::Join<aod::CollisionsEvSelRun2Cent, aod::McCollisionLabels>::iterator>(soa::Join<aod::CollisionsEvSelRun2Cent, aod::McCollisionLabels>::iterator const& collision, float& centmult)
+inline bool centralitySelection<soa::Join<aod::CollisionsEvSelRun2Cent, aod::McCollisionLabels>::iterator>(soa::Join<aod::CollisionsEvSelRun2Cent, aod::McCollisionLabels>::iterator const& collision, CentMultEstimatorType centMultEstimator, float& centmult)
 {
-  return centralitySelectionMult(collision, centmult);
+  return centralitySelectionMult(collision, centMultEstimator, centmult);
 }
 
-/// \brief Centrality selection for generator level collision table
+/// \brief Centrality selection for generator level collision table: the centrality/multiplicity comes already assigned
 template <>
-inline bool centralitySelection<aod::McCollision>(aod::McCollision const&, float& centmult)
+inline bool centralitySelection<aod::McCollision>(aod::McCollision const&, CentMultEstimatorType, float& centmult)
 {
-  if (centmult < ValidPercentileUpLimit && ValidPercentileLowLimit < centmult) {
-    return true;
-  } else {
-    return false;
-  }
+  return isCentMultPercentileValid(centmult);
 }
 
 /// @brief evalues the exclusion formula for the current multiplicity / centrality parameters
@@ -1454,11 +1490,41 @@ inline bool occupancySelection<aod::McCollision>(aod::McCollision const&)
 }
 
 //////////////////////////////////////////////////////////////////////////////////
+/// Z vertex selection
+//////////////////////////////////////////////////////////////////////////////////
+
+/// \brief The accepted z vertex range: min < zvtx < max
+struct ZvtxRange {
+  float min = 0.0f;
+  float max = 0.0f;
+};
+
+/// \brief Whether a z vertex position is within the z vertex range
+/// \param excludeZvtxZero if true, the z vertex position zero is excluded, as required when the tracks
+/// are selected on only one side of the TPC central membrane
+inline bool isZvtxInRange(float zvtx, ZvtxRange const& zvtxRange, bool excludeZvtxZero)
+{
+  return (zvtxRange.min < zvtx) && (zvtx < zvtxRange.max) && (!excludeZvtxZero || zvtx != 0.0f);
+}
+
+/// \brief Z vertex selection of the collision with the given z vertex range
+template <typename CollisionObject>
+inline bool zvtxSelection(CollisionObject const& collision, ZvtxRange const& zvtxRange, bool excludeZvtxZero)
+{
+  /* TODO: vertex quality checks */
+  bool zvtxsel = isZvtxInRange(collision.posZ(), zvtxRange, excludeZvtxZero);
+  collisionFlags.set(CollSelZVERTEXBIT, zvtxsel);
+  return zvtxsel;
+}
+
+//////////////////////////////////////////////////////////////////////////////////
 /// Event selection
 //////////////////////////////////////////////////////////////////////////////////
 
+/// \brief The event selection criteria shared by every variant: trigger, RCT, occupancy and multiplicities correlations
+/// It starts the selection flags of the collision
 template <typename CollisionObject>
-inline bool isEventSelected(CollisionObject const& collision, float& centormult)
+inline bool isEventCommonSelected(CollisionObject const& collision)
 {
   triggerFlags.reset();
   collisionFlags.reset();
@@ -1485,32 +1551,36 @@ inline bool isEventSelected(CollisionObject const& collision, float& centormult)
 
   bool occupancysel = occupancySelection(collision);
 
-  bool zvtxsel = false;
-  /* TODO: vertex quality checks */
-  if (zvtxlow < collision.posZ() && collision.posZ() < zvtxup) {
-    if (onlyInOneSide) {
-      if (collision.posZ() != 0.0) {
-        /* if only one side, we accept collisions which have zvtx different than zero */
-        zvtxsel = true;
-        collisionFlags.set(CollSelZVERTEXBIT);
-      }
-    } else {
-      zvtxsel = true;
-      collisionFlags.set(CollSelZVERTEXBIT);
-    }
-  }
-
-  bool centmultsel = centralitySelection(collision, centormult);
-
   bool centmultexclusion = isCollisionNotExcluded<CollisionObject>();
 
-  bool accepted = trigsel && rctsel && occupancysel && zvtxsel && centmultsel && centmultexclusion;
+  return trigsel && rctsel && occupancysel && centmultexclusion;
+}
+
+/// \brief The event selection of a collision which passed the common selection or not, as given by commonSelected,
+/// with the given centrality/multiplicity estimator and z vertex range
+/// It completes the selection flags of the collision started by isEventCommonSelected
+template <typename CollisionObject>
+inline bool isEventSelected(CollisionObject const& collision, bool commonSelected, CentMultEstimatorType centMultEstimator, ZvtxRange const& zvtxRange, bool excludeZvtxZero, float& centormult)
+{
+  bool zvtxsel = zvtxSelection(collision, zvtxRange, excludeZvtxZero);
+
+  bool centmultsel = centralitySelection(collision, centMultEstimator, centormult);
+
+  bool accepted = commonSelected && zvtxsel && centmultsel;
 
   if (accepted) {
     collisionFlags.set(CollSelSELECTED);
   }
 
   return accepted;
+}
+
+/// \brief The event selection of a collision with the given centrality/multiplicity estimator and z vertex range
+template <typename CollisionObject>
+inline bool isEventSelected(CollisionObject const& collision, CentMultEstimatorType centMultEstimator, ZvtxRange const& zvtxRange, bool excludeZvtxZero, float& centormult)
+{
+  bool commonSelected = isEventCommonSelected(collision);
+  return isEventSelected(collision, commonSelected, centMultEstimator, zvtxRange, excludeZvtxZero, centormult);
 }
 
 //////////////////////////////////////////////////////////////////////////////////
@@ -2083,6 +2153,215 @@ struct PIDSpeciesSelection {
   std::vector<TH1*> tpcnsigmasshiftneg{spnames.size(), nullptr};
   std::vector<TH1*> tofnsigmasshiftpos{spnames.size(), nullptr};
   std::vector<TH1*> tofnsigmasshiftneg{spnames.size(), nullptr};
+};
+
+//////////////////////////////////////////////////////////////////////////////////
+/// Event selection configuration, with the cuts with systematic variants
+//////////////////////////////////////////////////////////////////////////////////
+
+/// \brief Number of system types and of multiplicity sources, rows and columns of the event selection tables
+inline constexpr int NoOfSystemTypes = 11;
+inline constexpr int NoOfMultiplicitySources = 8;
+
+/// \brief Default upper limits of the multiplicity observables, per system type and multiplicity source
+inline constexpr float MultiplicityUpperLimitBase[NoOfSystemTypes][NoOfMultiplicitySources] = {
+  /* T0A, T0C, T0M, V0A, V0C, V0M, tracks, PV contr. tracks */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* no system */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* pp Run2 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* pPb Run2 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* Pbp Run2 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* PbPb Run2 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* XeXe Run2 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* pp Run3 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 100e3f, 10e3f, 400.0f}, /* PbPb Run3 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* NeNe Run3 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f},   /* OO Run3 */
+  {30e3f, 10e3f, 40e3f, 50e3f, 70e3f, 50e3f, 5e3f, 400.0f}    /* pO Run3 */
+};
+
+/// \brief Default multiplicity/centrality correlations exclusion formulae, per system type
+inline const std::string multiplicityCentralityCorrelationsFormulaBase[NoOfSystemTypes][1] = { // NOLINT
+  /* no system */ {""},
+  /* pp Run2   */ {""},
+  /* pPb Run2  */ {""},
+  /* Pbp Run2  */ {""},
+  /* PbPb Run2 */ {""},
+  /* XeXe Run2 */ {""},
+  /* pp Run3   */ {""},
+  /* PbPb Run3 */ {""},
+  /* NeNe Run3 */ {"((221.987-0.706581*[CT0C]+0.00906828*[CT0C]*[CT0C]-23.5275*sqrt([CT0C])-2.5*(38.5823+2.00054*[CT0C]+0.0125088*[CT0C]*[CT0C]-8.47825*sqrt([CT0C])-0.273493*[CT0C]*sqrt([CT0C])))<=[MNGLTRK])&&((-0.0729502+0.79403*[MNPVC]+5.0*(0.032005+0.00372503*[MNPVC]-7.18977e-06*[MNPVC]*[MNPVC]+0.412714*sqrt([MNPVC])))>[MNGLTRK])&&((-0.0729502+0.79403*[MNPVC]-5.0*(0.032005+0.00372503*[MNPVC]-7.18977e-06*[MNPVC]*[MNPVC]+0.412714*sqrt([MNPVC])))<=[MNGLTRK])"},
+  /* OO Run3   */ {"((180.584-0.211625*[CT0C]+0.00568101*[CT0C]*[CT0C]-20.9838*sqrt([CT0C])-2.5*(32.665+1.67341*[CT0C]+0.0113878*[CT0C]*[CT0C]-6.83271*sqrt([CT0C])-0.239428*[CT0C]*sqrt([CT0C])))<=[MNGLTRK])&&((-0.0533229+0.79235*[MNPVC]+5.0*(0.031512+0.0045874*[MNPVC]-1.06374e-05*[MNPVC]*[MNPVC]+0.407526*sqrt([MNPVC])))>[MNGLTRK])&&((-0.0533229+0.79235*[MNPVC]-5.0*(0.031512+0.0045874*[MNPVC]-1.06374e-05*[MNPVC]*[MNPVC]+0.407526*sqrt([MNPVC])))<=[MNGLTRK])"},
+  /* pO Run3   */ {""}};
+
+/// \brief The external names of the system types, in system type order: labels of the event selection tables
+inline std::vector<std::string> getSystemExternalNames()
+{
+  std::vector<std::string> names;
+  for (int isys = 0; isys < NoOfSystemTypes; ++isys) {
+    names.emplace_back(systemExternalNamesMap.at(isys));
+  }
+  return names;
+}
+
+/// \brief The configuration names of the multiplicity sources, in multiplicity source order: labels of the event selection tables
+inline std::vector<std::string> getMultiplicitySourceConfigNames()
+{
+  std::vector<std::string> names;
+  for (int isrc = 0; isrc < NoOfMultiplicitySources; ++isrc) {
+    names.emplace_back(multiplicitySourceConfigNamesMap.at(isrc));
+  }
+  return names;
+}
+
+/* The event selection cuts with systematic variants. Their names are full option paths, the group
+   prefixes do not compose. Each one is configured as "default;variant1;variant2;..." and the code
+   defaults have a single value: no variants unless configured. */
+inline constexpr char CentMultEstimatorCutName[] = "cfgEventSelection.centMultEstimator";
+inline constexpr char CentMultEstimatorCutDefault[] = "V0M";
+inline constexpr char ZvtxRangeCutName[] = "cfgEventSelection.zvtxRange";
+inline constexpr char ZvtxRangeCutDefault[] = "-7,7";
+
+/// \brief The centrality/multiplicity estimator cut: each value is an estimator name, V0M, CL0, CL1, FV0A, FT0M, FT0A, FT0C, NTPV or NOCM (none).
+/// It defines the centrality/multiplicity class of the collision
+using CentMultEstimatorCut = o2::analysis::cutvariants::Cut<std::string, o2::analysis::cutvariants::CutKind::ClassEstimator, CentMultEstimatorCutName, CentMultEstimatorCutDefault>;
+/// \brief The z vertex range cut: each value is a range "min,max" in cm, accepting min < zvtx < max
+using ZvtxRangeCut = o2::analysis::cutvariants::Cut<std::string, o2::analysis::cutvariants::CutKind::Collision, ZvtxRangeCutName, ZvtxRangeCutDefault>;
+
+/// \brief The occupancy selection configuration
+struct DptDptOccupancySelection : o2::framework::ConfigurableGroup {
+  std::string prefix = "cfgEventSelection.occupancySelection";
+  o2::framework::Configurable<std::string> occupancyEstimation{"occupancyEstimation", "None", "Occupancy estimation: None, Tracks, FT0C. Default None"};
+  o2::framework::Configurable<float> minOccupancy{"minOccupancy", 0.0f, "Minimum allowed occupancy. Depends on the occupancy estimation"};
+  o2::framework::Configurable<float> maxOccupancy{"maxOccupancy", 1e6f, "Maximum allowed occupancy. Depends on the occupancy estimation"};
+};
+
+/// \brief The event selection configuration, owned by dpt-dpt-filter. It includes the event selection cuts with systematic variants.
+/// The devices which need the variants declare it as a member of a plain struct, which is not registered as configurables,
+/// and set its cuts up from the dpt-dpt-filter options: they get the same variant indexes
+struct DptDptEventSelection : o2::framework::ConfigurableGroup {
+  std::string prefix = "cfgEventSelection";
+  o2::framework::Configurable<bool> fillQc{"fillQc", false, "Fill the quality control histograms. Default: false"};
+  o2::framework::Configurable<int64_t> minOrbit{"minOrbit", -1, "Lowest orbit to track"};
+  o2::framework::Configurable<int64_t> maxOrbit{"maxOrbit", INT64_MAX, "Highest orbit to track"};
+  o2::framework::Configurable<std::string> rctSource{"rctSource", "None", "RCT selection source: None,CBT,CBT_hadronPID,CBT_electronPID,CBT_calo,CBT_muon,CBT_muon_glo. Default: None"};
+  o2::framework::Configurable<o2::framework::LabeledArray<float>> multiplicityUpperLimit{"multiplicityUpperLimit", {MultiplicityUpperLimitBase[0], NoOfSystemTypes, NoOfMultiplicitySources, getSystemExternalNames(), getMultiplicitySourceConfigNames()}, "Upper limits for the multiplicity observables"};
+  o2::framework::Configurable<o2::framework::LabeledArray<std::string>> multiplicitiesExclusionFormula{"multiplicitiesExclusionFormula", {multiplicityCentralityCorrelationsFormulaBase[0], NoOfSystemTypes, 1, getSystemExternalNames(), {"Exclusion formula"}}, "Formula for excluding outliers of the multiplicities correlations. Use any parameter from centMultCorrelationsParamsMap"};
+  o2::framework::Configurable<std::string> triggSel{"triggSel", "mb+nocollintrstd+nocollinrofstd+nosamebunchpup+isvtxitstpc+gooditslayerall", "Trigger selection: check \'triggerSelectionBitsMap\' for options. Default: mb+nocollintrstd+nocollinrofstd+nosamebunchpup+isvtxitstpc+gooditslayerall"};
+  DptDptOccupancySelection occupancySelection;
+  CentMultEstimatorCut centMultEstimator;
+  ZvtxRangeCut zvtxRange;
+};
+
+/// \brief The family of the percentiles of a centrality/multiplicity estimator
+enum CentMultEstimatorFamily {
+  CentMultNoFamily = 0, ///< no percentile: no estimator (CentMultNOCM)
+  CentMultRun12Family,  ///< Run 1/2 percentiles, from the Run 2 centrality tables
+  CentMultRun3Family    ///< Run 3 percentiles, from the Run 3 centrality tables
+};
+
+/// \brief The family of the percentiles of the given centrality/multiplicity estimator
+inline CentMultEstimatorFamily getCentMultEstimatorFamily(CentMultEstimatorType centMultEstimator)
+{
+  switch (centMultEstimator) {
+    case CentMultV0M:
+    case CentMultCL0:
+    case CentMultCL1:
+      return CentMultRun12Family;
+    case CentMultFV0A:
+    case CentMultFT0M:
+    case CentMultFT0A:
+    case CentMultFT0C:
+    case CentMultNTPV:
+      return CentMultRun3Family;
+    default:
+      return CentMultNoFamily;
+  }
+}
+
+/// \brief The centrality/multiplicity estimators of the values of the centrality/multiplicity estimator cut, default first.
+/// With variants, every estimator has to give a percentile of the same family as the default one, Run 3 or Run 1/2:
+/// the centrality/multiplicity class boundaries are shared
+inline std::vector<CentMultEstimatorType> getCentMultEstimators(CentMultEstimatorCut const& centMultEstimatorCut)
+{
+  std::vector<CentMultEstimatorType> centMultEstimators;
+  for (std::size_t k = 0; k < centMultEstimatorCut.size(); ++k) {
+    centMultEstimators.push_back(getCentMultEstimator(centMultEstimatorCut[k]));
+    CentMultEstimatorFamily family = getCentMultEstimatorFamily(centMultEstimators[k]);
+    if (centMultEstimatorCut.hasVariants() && (family == CentMultNoFamily || family != getCentMultEstimatorFamily(centMultEstimators[0]))) {
+      LOGF(fatal, "Cut %s: estimator '%s' does not give a percentile of the same family as the default '%s': the class boundaries are shared", CentMultEstimatorCutName, centMultEstimatorCut[k], centMultEstimatorCut[0]);
+    }
+  }
+  return centMultEstimators;
+}
+
+/// \brief The z vertex ranges of the values of the z vertex range cut, default first
+inline std::vector<ZvtxRange> getZvtxRanges(ZvtxRangeCut const& zvtxRangeCut)
+{
+  using namespace o2::analysis::cutvariants;
+  constexpr std::size_t NoOfRangeLimits = 2;
+  std::vector<ZvtxRange> zvtxRanges;
+  for (std::size_t k = 0; k < zvtxRangeCut.size(); ++k) {
+    auto limits = splitValues(ZvtxRangeCutName, zvtxRangeCut[k], ',');
+    if (limits.size() != NoOfRangeLimits) {
+      LOGF(fatal, "Cut %s: value '%s' is not a range 'min,max'", ZvtxRangeCutName, zvtxRangeCut[k]);
+    }
+    ZvtxRange zvtxRange{parseValue<float>(ZvtxRangeCutName, limits[0]), parseValue<float>(ZvtxRangeCutName, limits[1])};
+    if (!(zvtxRange.min < zvtxRange.max)) {
+      LOGF(fatal, "Cut %s: range '%s' is empty", ZvtxRangeCutName, zvtxRangeCut[k]);
+    }
+    zvtxRanges.push_back(zvtxRange);
+  }
+  return zvtxRanges;
+}
+
+/// \brief Checks that every z vertex range is on the z vertex binning: within it, which has to cover the loosest range,
+/// and with its limits on bin edges. The number of bins of each range is then its whole number of bins of the bin width
+inline void checkZvtxRangesOnBinning(std::vector<ZvtxRange> const& zvtxRanges, float zvtxBinningMin, float zvtxBinningMax, float zvtxBinWidth)
+{
+  for (auto const& zvtxRange : zvtxRanges) {
+    if (zvtxRange.min < zvtxBinningMin || zvtxBinningMax < zvtxRange.max) {
+      LOGF(fatal, "Cut %s: range %.2f,%.2f is outside the z vertex binning [%.2f, %.2f], which has to cover the loosest range", ZvtxRangeCutName, zvtxRange.min, zvtxRange.max, zvtxBinningMin, zvtxBinningMax);
+    }
+    if (!isWholeNoOfZvtxBins(zvtxRange.min - zvtxBinningMin, zvtxBinWidth) || !isWholeNoOfZvtxBins(zvtxRange.max - zvtxBinningMin, zvtxBinWidth)) {
+      LOGF(fatal, "Cut %s: range %.2f,%.2f limits are not on the %.2f cm bin edges of the z vertex binning from %.2f", ZvtxRangeCutName, zvtxRange.min, zvtxRange.max, zvtxBinWidth, zvtxBinningMin);
+    }
+  }
+}
+
+/// \brief The centrality/multiplicity classes of a class specification "min-max,min-max,...", as cfgCentSpec
+/// The class code of a percentile follows the rule the correlations task applies: the first class with
+/// percentile < max, if percentile >= min, plus one. Zero if the percentile is outside every class
+struct CentMultClasses {
+  std::vector<float> min;
+  std::vector<float> max;
+
+  explicit CentMultClasses(std::string const& centMultClassesSpec)
+  {
+    auto tokens = TString(centMultClassesSpec.c_str()).Tokenize(",");
+    for (int i = 0; i < tokens->GetEntries(); ++i) {
+      float cmmin = 0.0f;
+      float cmmax = 0.0f;
+      sscanf(tokens->At(i)->GetName(), "%f-%f", &cmmin, &cmmax);
+      min.push_back(cmmin);
+      max.push_back(cmmax);
+    }
+    delete tokens;
+    if (min.empty() || static_cast<uint64_t>(min.size()) > o2::analysis::cutvariants::CutRegistry::FieldMask) {
+      LOGF(fatal, "Centrality/multiplicity classes '%s': %d classes, between 1 and %d supported", centMultClassesSpec.c_str(), static_cast<int>(min.size()), static_cast<int>(o2::analysis::cutvariants::CutRegistry::FieldMask));
+    }
+  }
+
+  int size() const { return static_cast<int>(min.size()); }
+
+  int classCode(float centmult) const
+  {
+    for (std::size_t i = 0; i < max.size(); ++i) {
+      if (centmult < max[i]) {
+        return (centmult < min[i]) ? 0 : static_cast<int>(i) + 1;
+      }
+    }
+    return 0;
+  }
 };
 
 } // namespace dptdptfilter
