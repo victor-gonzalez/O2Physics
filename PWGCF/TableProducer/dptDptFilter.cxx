@@ -786,16 +786,16 @@ struct DptDptFilter {
         }
       }
     };
-    if (doprocessWithCent || doprocessWithCentDetectorLevel || doprocessWithCentGeneratorLevel) {
+    if (doprocessWithCent.value || doprocessWithCentDetectorLevel.value || doprocessWithCentGeneratorLevel.value) {
       checkFamily(CentMultRun3Family, "Run 3 centrality information");
     }
-    if (doprocessWithRun2Cent || doprocessWithRun2CentDetectorLevel || doprocessWithRun2CentGeneratorLevel) {
+    if (doprocessWithRun2Cent.value || doprocessWithRun2CentDetectorLevel.value || doprocessWithRun2CentGeneratorLevel.value) {
       checkFamily(CentMultRun12Family, "Run 1/2 centrality information");
     }
-    if (doprocessWithoutCent || doprocessWithoutCentDetectorLevel || doprocessWithoutCentWithoutEvSelDetectorLevel || doprocessWithoutCentGeneratorLevel) {
+    if (doprocessWithoutCent.value || doprocessWithoutCentDetectorLevel.value || doprocessWithoutCentWithoutEvSelDetectorLevel.value || doprocessWithoutCentGeneratorLevel.value) {
       checkFamily(CentMultNoFamily, "no centrality information: only NOCM, without variants");
     }
-    if ((doprocessOnTheFlyGeneratorLevel || doprocessVertexGenerated) && cfgEventSelection.centMultEstimator.hasVariants()) {
+    if ((doprocessOnTheFlyGeneratorLevel.value || doprocessVertexGenerated.value) && cfgEventSelection.centMultEstimator.hasVariants()) {
       LOGF(fatal, "Cut %s: estimator variants are not supported at generator level without reconstructed collisions", CentMultEstimatorCutName);
     }
   }
