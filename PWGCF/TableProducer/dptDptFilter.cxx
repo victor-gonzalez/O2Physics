@@ -74,20 +74,29 @@ using namespace o2::common::core;
 
 namespace o2::analysis::dptdptfilter
 {
+/* the tracks of the collision selection and of the generated not reconstructed filtering */
 using DptDptFullTracks = soa::Join<aod::Tracks, aod::TracksExtra, aod::TrackSelection, aod::TracksDCA>;
-using DptDptFullTracksAmbiguous = soa::Join<aod::Tracks, aod::TracksExtra, aod::TrackSelection, aod::TracksDCA, aod::TrackCompColls>;
 using DptDptTracksPID = soa::Join<aod::pidTPCEl, aod::pidTPCMu, aod::pidTPCPi, aod::pidTPCKa, aod::pidTPCPr, aod::pidTPCDe, aod::pidTOFEl, aod::pidTOFMu, aod::pidTOFPi, aod::pidTOFKa, aod::pidTOFPr, aod::pidTOFDe, aod::pidTOFbeta>;
 using DptDptTracksFullPID = soa::Join<aod::pidTPCFullEl, aod::pidTPCFullMu, aod::pidTPCFullPi, aod::pidTPCFullKa, aod::pidTPCFullPr, aod::pidTPCFullDe, aod::pidTOFFullEl, aod::pidTOFFullMu, aod::pidTOFFullPi, aod::pidTOFFullKa, aod::pidTOFFullPr, aod::pidTOFFullDe, aod::pidTOFbeta>;
-using DptDptFullTracksPID = soa::Join<DptDptFullTracks, DptDptTracksPID>;
-using DptDptFullTracksPIDAmbiguous = soa::Join<DptDptFullTracksAmbiguous, DptDptTracksPID>;
-using DptDptFullTracksFullPID = soa::Join<DptDptFullTracks, DptDptTracksFullPID>;
-using DptDptFullTracksFullPIDAmbiguous = soa::Join<DptDptFullTracksAmbiguous, DptDptTracksFullPID>;
 using DptDptFullTracksDetLevel = soa::Join<aod::Tracks, aod::McTrackLabels, aod::TracksExtra, aod::TrackSelection, aod::TracksDCA>;
-using DptDptFullTracksDetLevelAmbiguous = soa::Join<aod::Tracks, aod::McTrackLabels, aod::TracksExtra, aod::TrackSelection, aod::TracksDCA, aod::TrackCompColls>;
 using DptDptFullTracksPIDDetLevel = soa::Join<DptDptFullTracksDetLevel, DptDptTracksPID>;
-using DptDptFullTracksPIDDetLevelAmbiguous = soa::Join<DptDptFullTracksDetLevelAmbiguous, DptDptTracksPID>;
-using DptDptFullTracksFullPIDDetLevel = soa::Join<DptDptFullTracksDetLevel, DptDptTracksFullPID>;
-using DptDptFullTracksFullPIDDetLevelAmbiguous = soa::Join<DptDptFullTracksDetLevelAmbiguous, DptDptTracksFullPID>;
+/* the tracks of the track filtering: always with their compatible collisions, for the ambiguous tracks option */
+using DptDptAssociatedTracks = soa::Join<aod::Tracks, aod::TracksExtra, aod::TrackSelection, aod::TracksDCA, aod::TrackCompColls>;
+using DptDptAssociatedTracksPID = soa::Join<DptDptAssociatedTracks, DptDptTracksPID>;
+using DptDptAssociatedTracksFullPID = soa::Join<DptDptAssociatedTracks, DptDptTracksFullPID>;
+using DptDptAssociatedTracksDetLevel = soa::Join<aod::Tracks, aod::McTrackLabels, aod::TracksExtra, aod::TrackSelection, aod::TracksDCA, aod::TrackCompColls>;
+using DptDptAssociatedTracksPIDDetLevel = soa::Join<DptDptAssociatedTracksDetLevel, DptDptTracksPID>;
+using DptDptAssociatedTracksFullPIDDetLevel = soa::Join<DptDptAssociatedTracksDetLevel, DptDptTracksFullPID>;
+/* the collisions of the track filtering: with their default acceptance and their collision word */
+using DptDptFilteredCollisions = soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo, aod::DptDptCFCollisionWords>;
+
+/// \brief The selection of a track in every variant: whether it passes the track type selection of each
+/// accept flag of the track word, and its species with each PID value
+struct TrackVariantsSelection {
+  std::array<bool, o2::analysis::cutvariants::CutRegistry::MaxTrackQualityVariants + 1> qualityPassed{}; ///< per accept flag, 0 the default
+  std::array<int8_t, o2::analysis::cutvariants::CutRegistry::MaxPidVariants + 1> species{};              ///< per PID value, 0 the default: the species index, negative if not identified or excluded
+  bool anyQualityPassed = false;                                                                         ///< whether any track type selection is passed
+};
 
 bool fullDerivedData = false; /* produce full derived data for its external storage */
 TpcExcludeTrack tpcExcluder;  ///< the TPC excluder object instance
@@ -239,6 +248,145 @@ std::vector<int> trkMultPos;  // multiplicity of positive tracks
 std::vector<int> trkMultNeg;  // multiplicity of negative tracks
 std::vector<int> partMultPos; // multiplicity of positive particles
 std::vector<int> partMultNeg; // multiplicity of negative particles
+//////////////////////////////////////////////////////////////////////////////////
+/// The track selections of dpt-dpt-filter-tracks with their systematic variants, built from its options
+//////////////////////////////////////////////////////////////////////////////////
+
+/// \brief The selection of the track type of one track-quality variant: the filters of the track type, built
+/// with the tuning of the variant, and whether the ambiguous tracks are rejected in the variant
+struct DptDptTrackTypeSelection {
+  int trackType = 0;                               ///< the track type, as cfgTrackType
+  bool rejectAmbiguousTracks = true;               ///< reject the tracks compatible with more than one collision, or with another one
+  std::vector<DptDptTrackSelection*> trackFilters; ///< the track filters of the track type, with the tuning applied
+
+  /// \brief Whether the track matches the track type, with the tuning applied
+  /// \param fillHistograms fill the histograms of the selected tracks of the filters
+  template <typename TrackObject>
+  bool matchesTrackType(TrackObject const& track, bool fillHistograms) const
+  {
+    if (trackType == TrackTypePWGMM) {
+      // under tests MM track selection
+      // see: https://indico.cern.ch/event/1383788/contributions/5816953/attachments/2805905/4896281/TrackSel_GlobalTracks_vs_MMTrackSel.pdf
+      // it should be equivalent to this
+      //       (track.passedDCAxy && track.passedDCAz && track.passedGoldenChi2) &&
+      //       (track.passedITSNCls && track.passedITSChi2NDF && track.passedITSHits) &&
+      //       (!track.hasTPC || (track.passedTPCNCls && track.passedTPCChi2NDF && track.passedTPCCrossedRowsOverNCls));
+      return track.hasITS() && ((track.trackCutFlag() & TrackSelectionITS) == TrackSelectionITS) &&
+             (!track.hasTPC() || ((track.trackCutFlag() & TrackSelectionTPC) == TrackSelectionTPC)) &&
+             ((track.trackCutFlag() & TrackSelectionDCA) == TrackSelectionDCA);
+    } else {
+      for (auto const& filter : trackFilters) {
+        if (fillHistograms ? filter->isSelected(track) : filter->passes(track)) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  /// \brief Whether the track is within the acceptance and matches the track type, with the tuning applied.
+  /// The ambiguous tracks are handled apart, with rejectsAmbiguousTrack
+  template <typename CollisionsObject, typename TrackObject>
+  bool acceptsTrack(TrackObject const& track, bool fillHistograms) const
+  {
+    return inTheAcceptance<CollisionsObject>(track) && matchesTrackType(track, fillHistograms);
+  }
+
+  /// \brief Whether an ambiguous track, or not as given by `ambiguous`, is rejected
+  bool rejectsAmbiguousTrack(bool ambiguous) const { return rejectAmbiguousTracks && ambiguous; }
+};
+
+/// \brief The tuning of the track type selection in the given variant: the values of the options of the tuning in that variant
+TrackSelectionTuneCfg getTrackSelectionTune(DptDptTrackSelectionTune const& tuneOptions, int variant)
+{
+  using o2::analysis::cutvariants::CutRegistry;
+  auto valueOf = [variant](auto const& option) { return option[CutRegistry::valueIndexOf(option.registryId, variant)]; };
+  TrackSelectionTuneCfg tune;
+  auto itsClusters = valueOf(tuneOptions.itsClusters);
+  tune.mUseITSclusters = itsClusters.has_value();
+  tune.mITSclusters = itsClusters.value_or(tune.mITSclusters);
+  auto tpcClusters = valueOf(tuneOptions.tpcClusters);
+  tune.mUseTPCclusters = tpcClusters.has_value();
+  tune.mTPCclusters = tpcClusters.value_or(tune.mTPCclusters);
+  auto tpcCrossedRows = valueOf(tuneOptions.tpcCrossedRows);
+  tune.mUseTPCxRows = tpcCrossedRows.has_value();
+  tune.mTPCxRows = tpcCrossedRows.value_or(tune.mTPCxRows);
+  auto tpcCrossedRowsOverFindableClusters = valueOf(tuneOptions.tpcCrossedRowsOverFindableClusters);
+  tune.mUseTPCXRoFClusters = tpcCrossedRowsOverFindableClusters.has_value();
+  tune.mTPCXRoFClusters = tpcCrossedRowsOverFindableClusters.value_or(tune.mTPCXRoFClusters);
+  auto tpcSharedClustersFraction = valueOf(tuneOptions.tpcSharedClustersFraction);
+  tune.mUseFractionTpcSharedClusters = tpcSharedClustersFraction.has_value();
+  tune.mFractionTpcSharedClusters = tpcSharedClustersFraction.value_or(tune.mFractionTpcSharedClusters);
+  auto dcaXY = valueOf(tuneOptions.dcaXY);
+  tune.mUseDCAxy = dcaXY.has_value();
+  tune.mDCAxy = dcaXY.value_or(tune.mDCAxy);
+  auto dcaZ = valueOf(tuneOptions.dcaZ);
+  tune.mUseDCAz = dcaZ.has_value();
+  tune.mDCAz = dcaZ.value_or(tune.mDCAz);
+  tune.mUseIt = tune.mUseITSclusters || tune.mUseTPCclusters || tune.mUseTPCxRows || tune.mUseTPCXRoFClusters ||
+                tune.mUseFractionTpcSharedClusters || tune.mUseDCAxy || tune.mUseDCAz;
+  return tune;
+}
+
+/// \brief Checks that every value of the ambiguous tracks option is "reject" or "allow"
+void checkAmbiguousTracksOption(AmbiguousTracksOption const& option)
+{
+  for (std::size_t k = 0; k < option.size(); ++k) {
+    if (option[k] != AmbiguousTracksReject && option[k] != AmbiguousTracksAllow) {
+      LOGF(fatal, "Option %s: value '%s' is not %s or %s", AmbiguousTracksOptionName, option[k].c_str(), AmbiguousTracksReject, AmbiguousTracksAllow);
+    }
+  }
+}
+
+/// \brief Whether the ambiguous tracks are rejected in the given variant
+bool rejectsAmbiguousTracks(AmbiguousTracksOption const& option, int variant)
+{
+  using o2::analysis::cutvariants::CutRegistry;
+  return option[CutRegistry::valueIndexOf(option.registryId, variant)] == AmbiguousTracksReject;
+}
+
+/// \brief The track type selections, one per accept flag of the track word: the default (flag 0) and one
+/// per track-quality variant, each with the tuning and the ambiguous tracks option of its variant
+std::vector<DptDptTrackTypeSelection> buildTrackTypeSelections(int trackType, DptDptTrackSelectionTune const& tuneOptions, AmbiguousTracksOption const& ambiguousTracks, TList* outputList)
+{
+  using o2::analysis::cutvariants::CutKind;
+  using o2::analysis::cutvariants::CutRegistry;
+  std::vector<DptDptTrackTypeSelection> selections;
+  for (int v = 0; v < CutRegistry::nVariants(); ++v) {
+    if (v == 0 || CutRegistry::variantKind(v) == CutKind::TrackQuality) {
+      std::size_t flag = CutRegistry::flagOfVariant(v);
+      if (selections.size() <= flag) {
+        selections.resize(flag + 1);
+      }
+      DptDptTrackTypeSelection& selection = selections[flag];
+      selection.trackType = trackType;
+      selection.rejectAmbiguousTracks = rejectsAmbiguousTracks(ambiguousTracks, v);
+      selection.trackFilters = DptDptTrackSelection::createTrackFilters(trackType, getTrackSelectionTune(tuneOptions, v), outputList, (v == 0) ? std::string{} : "_" + CutRegistry::variantTag(v));
+    }
+  }
+  return selections;
+}
+
+/// \brief The PID species selections, one per PID value: the default (0) and one per PID variant
+std::vector<PIDSpeciesSelection> buildPIDSpeciesSelections(DptDptPIDSelection& pidSelection)
+{
+  using o2::analysis::cutvariants::CutRegistry;
+  std::vector<PIDSpeciesSelection> selections(CutRegistry::nPidValues());
+  for (int k = 0; k < CutRegistry::nPidValues(); ++k) {
+    o2::analysis::cutvariants::forEachSpecies(pidSelection, [&selections, k](auto const& species, int sp) {
+      if (species.inUse()) {
+        TrackSelectionPIDCfg configuration = species.getConfiguration(k);
+        if (configuration.mExclude) {
+          selections[k].addExcludedSpecies(sp, &configuration);
+        } else {
+          selections[k].addSpecies(sp, &configuration);
+        }
+      }
+    });
+  }
+  return selections;
+}
+
 } // namespace o2::analysis::dptdptfilter
 
 using namespace dptdptfilter;
@@ -1281,6 +1429,8 @@ struct DptDptFilterTracks {
   Produces<aod::DptDptCFTracksInfo> tracksinfo;
   Produces<aod::ScannedTrueTracks> scannedgentracks;
   Produces<aod::DptDptCFGenTracksInfo> gentracksinfo;
+  Produces<aod::DptDptCFTrackWords> trackwords;
+  Produces<aod::DptDptCFGenTrackWords> gentrackwords;
 
   Service<o2::ccdb::BasicCCDBManager> ccdb{};
   bool storedccdbinfo = false;
@@ -1296,30 +1446,20 @@ struct DptDptFilterTracks {
   Configurable<o2::analysis::CheckRangeCfg> cfgTraceDCAOutliers{"cfgTraceDCAOutliers", {.mDoIt = false, .mLowValue = 0.0, .mUpValue = 0.0}, "Track the generator level DCAxy outliers: false/true, low dcaxy, up dcaxy. Default {false,0.0,0.0}"};
   Configurable<bool> cfgTraceOutOfSpeciesParticles{"cfgTraceOutOfSpeciesParticles", false, "Track the particles which are not e,mu,pi,K,p,d: false/true. Default false"};
   Configurable<int> cfgRecoIdMethod{"cfgRecoIdMethod", 0, "Method for identifying reconstructed tracks: 0 No PID, 1 PID, 2 mcparticle, 3 mcparticle only primaries, 4 mcparticle only sec, 5 mcparicle only sec from decays, 6 mcparticle only sec from material. Default 0"};
-  Configurable<o2::analysis::TrackSelectionTuneCfg> cfgTuneTrackSelection{"cfgTuneTrackSelection", {}, "Track selection: {useit: true/false, tpccls-useit, tpcxrws-useit, tpcxrfc-useit, tpcshcls-useit, dcaxy-useit, dcaz-useit}. Default {false,0.70,false,0.8,false,0.4,false,2.4,false,3.2,false}"};
-  Configurable<o2::analysis::TrackSelectionPIDCfg> cfgPionPIDSelection{"cfgPionPIDSelection",
-                                                                       {},
-                                                                       "PID criteria for pions"};
-  Configurable<o2::analysis::TrackSelectionPIDCfg> cfgKaonPIDSelection{"cfgKaonPIDSelection",
-                                                                       {},
-                                                                       "PID criteria for kaons"};
-  Configurable<o2::analysis::TrackSelectionPIDCfg> cfgProtonPIDSelection{"cfgProtonPIDSelection",
-                                                                         {},
-                                                                         "PID criteria for protons"};
-  Configurable<o2::analysis::TrackSelectionPIDCfg> cfgElectronPIDSelection{"cfgElectronPIDSelection",
-                                                                           {},
-                                                                           "PID criteria for electrons"};
-  Configurable<o2::analysis::TrackSelectionPIDCfg> cfgMuonPIDSelection{"cfgMuonPIDSelection",
-                                                                       {},
-                                                                       "PID criteria for muons"};
-  Configurable<o2::analysis::TrackSelectionPIDCfg> cfgDeuteronPIDSelection{"cfgDeuteronPIDSelection",
-                                                                           {},
-                                                                           "PID criteria for deuterons"};
+  /* the track selection options with systematic variants: the tuning of the track type, the ambiguous tracks and the PID */
+  dptdptfilter::DptDptTrackSelectionTune cfgTuneTrackSelection;
+  dptdptfilter::AmbiguousTracksOption cfgAmbiguousTracks;
+  dptdptfilter::DptDptPIDSelection cfgPIDSelection;
 
   OutputObj<TList> fOutput{"DptDptFilterTracksInfo", OutputObjHandlingPolicy::AnalysisObject};
   Service<o2::framework::O2DatabasePDG> fPDG{};
-  PIDSpeciesSelection pidselector;
-  bool checkAmbiguousTracks = false;
+  std::vector<DptDptTrackTypeSelection> trackTypeSelections; ///< one per accept flag of the track word, the default first
+  std::vector<PIDSpeciesSelection> pidSpeciesSelections;     ///< one per PID value, the default first
+
+  /// \brief The default track type selection
+  DptDptTrackTypeSelection const& defaultTrackTypeSelection() const { return trackTypeSelections[0]; }
+  /// \brief The default PID species selection
+  PIDSpeciesSelection& defaultPIDSpeciesSelection() { return pidSpeciesSelections[0]; }
 
   std::vector<bool> particleReconstructed;
 
@@ -1370,15 +1510,18 @@ struct DptDptFilterTracks {
     fOutputList->SetOwner(true);
     fOutput.setObject(fOutputList);
 
-    /* the track types and combinations */
-    tracktype = cfgTrackType.value;
-
     /* incorporate configuration parameters to the output */
     fOutputList->Add(new TParameter<int>("TrackType", cfgTrackType, 'f'));
     fOutputList->Add(new TParameter<int>("TrackOneCharge", 1, 'f'));
     fOutputList->Add(new TParameter<int>("TrackTwoCharge", -1, 'f'));
 
-    DptDptTrackSelection::initializeTrackSelection(cfgTuneTrackSelection.value, fOutputList);
+    /* the track selection options with systematic variants: register them and assign the variant indexes */
+    o2::analysis::cutvariants::setupCuts([](auto& cut) { return cut.configured(); }, cfgTuneTrackSelection, cfgAmbiguousTracks, cfgPIDSelection);
+    o2::analysis::cutvariants::CutRegistry::print();
+    checkAmbiguousTracksOption(cfgAmbiguousTracks);
+    /* one track type selection per accept flag of the track word, and one PID species selection per PID value */
+    trackTypeSelections = buildTrackTypeSelections(cfgTrackType.value, cfgTuneTrackSelection, cfgAmbiguousTracks, fOutputList);
+    pidSpeciesSelections = buildPIDSpeciesSelections(cfgPIDSelection);
     traceDCAOutliers = cfgTraceDCAOutliers;
     traceOutOfSpeciesParticles = cfgTraceOutOfSpeciesParticles;
     recoIdMethod = cfgRecoIdMethod;
@@ -1395,31 +1538,6 @@ struct DptDptFilterTracks {
     o2::framework::LabeledArray<std::string> tmpLabeledArray = {};
     getTaskOptionValue(initContext, "dpt-dpt-filter", "cfgSystemForPeriod", tmpLabeledArray, false);
     fSystem = getSystemType(tmpLabeledArray);
-
-    /* required ambiguous tracks checks? */
-    if (dofilterDetectorLevelWithoutPIDAmbiguous || dofilterDetectorLevelWithPIDAmbiguous || dofilterDetectorLevelWithFullPIDAmbiguous ||
-        dofilterRecoWithoutPIDAmbiguous || dofilterRecoWithPIDAmbiguous || dofilterRecoWithFullPIDAmbiguous) {
-      checkAmbiguousTracks = true;
-    }
-
-    /* configure the PID selection */
-    auto insertInPIDselector = [&](auto cfg, uint sp) {
-      if (cfg.value.mUseIt) {
-        if (cfg.value.mExclude) {
-          pidselector.addExcludedSpecies(sp, &(cfg.value));
-          LOGF(info, "Incorporated species: %s to PID selection for exclusion", pidselector.spnames[sp].data());
-        } else {
-          pidselector.addSpecies(sp, &(cfg.value));
-          LOGF(info, "Incorporated species: %s to PID selection", pidselector.spnames[sp].data());
-        }
-      }
-    };
-    insertInPIDselector(cfgElectronPIDSelection, 0);
-    insertInPIDselector(cfgMuonPIDSelection, 1);
-    insertInPIDselector(cfgPionPIDSelection, 2);
-    insertInPIDselector(cfgKaonPIDSelection, 3);
-    insertInPIDselector(cfgProtonPIDSelection, 4);
-    insertInPIDselector(cfgDeuteronPIDSelection, 5);
 
     if ((fDataType == kData) || (fDataType == kDataNoEvtSel) || (fDataType == kMC)) {
       /* create the reconstructed data histograms */
@@ -1438,7 +1556,7 @@ struct DptDptFilterTracks {
       fhDCAzA = new TH1F("DCAzA", "DCA_{z} distribution for reconstructed;DCA_{z} (cm);counts", 1000, -4.0, 4.0);
       fhFineDCAzA = new TH1F("FineDCAzA", "DCA_{z} distribution for reconstructed;DCA_{z} (cm);counts", 4000, -1.0, 1.0);
 
-      if (checkAmbiguousTracks) {
+      {
         /* let's allocate the ambigous tracks tracking histograms*/
         fhAmbiguousTrackType = new TH2D("fHistAmbiguousTracksType", "Ambiguous tracks type vs. multiplicity class;Ambiguous track type;Multiplicity (%);counts", 4, -0.5, 3.5, 101, -0.5, 100.5);
         fhAmbiguousTrackPt = new TH2F("fHistAmbiguousTracksPt", "Ambiguous tracks #it{p}_{T} vs. multiplicity class;#it{p}_{T} (GeV/#it{c});Multiplicity (%);counts", 100, 0.0, 15.0, 101, -0.5, 100.5);
@@ -1446,7 +1564,7 @@ struct DptDptFilterTracks {
         fhCompatibleCollisionsZVtxRms = new TH2F("fHistCompatibleCollisionsZVtxRms", "Compatible collisions #it{z}_{vtx} RMS;#sigma_{#it{z}_{vtx}};Multiplicity (%);counts", 100, -10.0, 10.0, 101, -0.5, 100.5);
       }
 
-      uint nspecies = pidselector.getNSpecies();
+      uint nspecies = defaultPIDSpeciesSelection().getNSpecies();
       auto reserveHistos = [&](uint n) {
         fhPA.reserve(n);
         fhPtA.reserve(n);
@@ -1483,13 +1601,13 @@ struct DptDptFilterTracks {
         /* no species so charged tracks analysis*/
         LOGF(info, "Unidentified analysis");
         reserveHistos(1);
-        createHistos(0, pidselector.getHadFName(), pidselector.getHadTitle());
+        createHistos(0, defaultPIDSpeciesSelection().getHadFName(), defaultPIDSpeciesSelection().getHadTitle());
       } else {
         reserveHistos(nspecies);
         LOGF(info, "Identified analysis with %d species", nspecies);
         for (uint sp = 0; sp < nspecies; ++sp) {
-          LOGF(info, "Adding species %s", pidselector.getSpeciesFName(sp));
-          createHistos(sp, pidselector.getSpeciesFName(sp), pidselector.getSpeciesTitle(sp));
+          LOGF(info, "Adding species %s", defaultPIDSpeciesSelection().getSpeciesFName(sp));
+          createHistos(sp, defaultPIDSpeciesSelection().getSpeciesFName(sp), defaultPIDSpeciesSelection().getSpeciesTitle(sp));
         }
       }
 
@@ -1508,7 +1626,7 @@ struct DptDptFilterTracks {
       fOutputList->Add(fhDCAzB);
       fOutputList->Add(fhDCAzA);
       fOutputList->Add(fhFineDCAzA);
-      if (checkAmbiguousTracks) {
+      {
         fOutputList->Add(fhAmbiguousTrackType);
         fOutputList->Add(fhAmbiguousTrackPt);
         fOutputList->Add(fhAmbiguityDegree);
@@ -1577,14 +1695,14 @@ struct DptDptFilterTracks {
         partMultPos[ix] = 0;
         partMultNeg[ix] = 0;
       };
-      uint nspecies = pidselector.getNSpecies();
+      uint nspecies = defaultPIDSpeciesSelection().getNSpecies();
       if (nspecies == 0) {
         reserveTruthHistos(1);
-        createTruthHistos(0, pidselector.getHadFName(), pidselector.getHadTitle());
+        createTruthHistos(0, defaultPIDSpeciesSelection().getHadFName(), defaultPIDSpeciesSelection().getHadTitle());
       } else {
         reserveTruthHistos(nspecies);
         for (uint sp = 0; sp < nspecies; ++sp) {
-          createTruthHistos(sp, pidselector.getSpeciesFName(sp), pidselector.getSpeciesTitle(sp));
+          createTruthHistos(sp, defaultPIDSpeciesSelection().getSpeciesFName(sp), defaultPIDSpeciesSelection().getSpeciesTitle(sp));
         }
       }
 
@@ -1635,18 +1753,28 @@ struct DptDptFilterTracks {
       LOGF(info, "Getting information for PID adjustment from %s, at %s", cfgCCDBPathNamePID.c_str(), cfgCCDBDatePID.c_str());
       TList* pidinfo = getCCDBInput(ccdb, cfgCCDBPathNamePID.c_str(), cfgCCDBDatePID.c_str());
       if (pidinfo != nullptr) {
-        pidselector.storePIDAdjustments(pidinfo);
+        for (auto& pidSpeciesSelection : pidSpeciesSelections) {
+          pidSpeciesSelection.storePIDAdjustments(pidinfo);
+        }
       }
       storedccdbinfo = true;
     }
   }
 
   template <StrongDebugging outdebug, typename TrackObject>
-  int8_t trackIdentification(TrackObject const& track);
+  int8_t trackIdentification(TrackObject const& track, PIDSpeciesSelection& pidSpeciesSelection);
   template <StrongDebugging outdebug, typename CollisionsObject, typename TrackObject>
   int8_t selectTrack(TrackObject const& track);
-  template <StrongDebugging outdebug, typename CollisionObjects, typename TrackObject>
-  int8_t selectTrackAmbiguousCheck(CollisionObjects const& collisions, TrackObject const& track);
+  template <typename TrackObject>
+  int8_t speciesTrackId(TrackObject const& track, int8_t sp);
+  template <typename CollisionObjects, typename TrackObject>
+  bool isAmbiguousTrack(CollisionObjects const& collisions, TrackObject const& track, bool fillHistograms);
+  template <StrongDebugging outdebug, typename CollisionsObject, typename TrackObject>
+  TrackVariantsSelection selectTrackVariants(TrackObject const& track, bool ambiguous, bool defaultCollisionAccepted);
+  template <typename TrackObject>
+  int8_t defaultTrackId(TrackObject const& track, TrackVariantsSelection const& selection, bool ambiguous);
+  uint64_t trackWord(TrackVariantsSelection const& selection, bool negative) const;
+  uint64_t generatorTrackWord(int8_t pid) const;
   template <typename ParticleObject>
   int8_t identifyParticle(ParticleObject const& particle);
   template <typename ParticleObject>
@@ -1675,9 +1803,11 @@ struct DptDptFilterTracks {
 
   /* TODO: as it is now when the derived data is stored (fullDerivedData = true) */
   /* the collision index stored with the track is wrong. This has to be fixed    */
+  /// \brief Filters the tracks: the default track id and the track word of each of them. The track
+  /// word is evaluated for the tracks of the collisions accepted in any variant; the default track id,
+  /// with the histograms, for the tracks of the collisions accepted by default
   template <StrongDebugging outdebug, typename passedtracks>
-  void filterTracks(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo> const& collisions,
-                    passedtracks const& tracks)
+  void filterTracks(DptDptFilteredCollisions const& collisions, passedtracks const& tracks)
   {
     /* do check for special adjustments */
     getCCDBInformation();
@@ -1686,6 +1816,7 @@ struct DptDptFilterTracks {
     int ncollaccepted = 0;
     if (!fullDerivedData) {
       tracksinfo.reserve(tracks.size());
+      trackwords.reserve(tracks.size());
     }
     for (auto const& collision : collisions) {
       if (collision.collisionaccepted()) {
@@ -1694,27 +1825,33 @@ struct DptDptFilterTracks {
     }
     for (auto const& track : tracks) {
       int8_t pid = -1;
-      if (track.has_collision() && (track.template collision_as<soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>>()).collisionaccepted()) {
-        pid = selectTrackAmbiguousCheck<outdebug>(collisions, track);
+      uint64_t word = 0;
+      if (track.has_collision()) {
+        auto collision = track.template collision_as<DptDptFilteredCollisions>();
+        bool defaultCollisionAccepted = collision.collisionaccepted();
+        bool collisionAcceptedInAnyVariant = (collision.collisionWord() != 0);
+        if (defaultCollisionAccepted || collisionAcceptedInAnyVariant) {
+          bool ambiguous = isAmbiguousTrack(collisions, track, defaultCollisionAccepted);
+          TrackVariantsSelection selection = selectTrackVariants<outdebug, DptDptFilteredCollisions>(track, ambiguous, defaultCollisionAccepted);
+          if (defaultCollisionAccepted) {
+            pid = defaultTrackId(track, selection, ambiguous);
+          }
+          if (collisionAcceptedInAnyVariant) {
+            word = trackWord(selection, track.sign() < 0);
+          }
+        }
+      }
+      if (!(pid < 0)) {
+        naccepted++;
+      }
+      if (fullDerivedData) {
         if (!(pid < 0)) {
-          naccepted++;
-          if (fullDerivedData) {
-            LOGF(fatal, "Stored derived data not prepared for saving the proper new collision id");
-            scannedtracks((track.template collision_as<soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>>()).globalIndex(), pid, track.pt(), track.eta(), track.phi());
-          } else {
-            tracksinfo(pid);
-          }
-        } else {
-          if (!fullDerivedData) {
-            /* track not accepted */
-            tracksinfo(pid);
-          }
+          LOGF(fatal, "Stored derived data not prepared for saving the proper new collision id");
+          scannedtracks((track.template collision_as<DptDptFilteredCollisions>()).globalIndex(), pid, track.pt(), track.eta(), track.phi());
         }
       } else {
-        if (!fullDerivedData) {
-          /* track collision not accepted */
-          tracksinfo(pid);
-        }
+        tracksinfo(pid);
+        trackwords(word);
       }
     }
     LOGF(DPTDPTFILTERLOGCOLLISIONS,
@@ -1756,6 +1893,7 @@ struct DptDptFilterTracks {
     int acceptedcollisions = 0;
     if (!fullDerivedData) {
       gentracksinfo.reserve(particles.size());
+      gentrackwords.reserve(particles.size());
     }
 
     for (auto const& gencoll : gencollisions) {
@@ -1784,6 +1922,7 @@ struct DptDptFilterTracks {
       }
       if (!fullDerivedData) {
         gentracksinfo(pid);
+        gentrackwords(generatorTrackWord(pid));
       }
     }
     LOGF(DPTDPTFILTERLOGCOLLISIONS,
@@ -1804,6 +1943,7 @@ struct DptDptFilterTracks {
     int acceptedcollisions = 0;
     if (!fullDerivedData) {
       gentracksinfo.reserve(particles.size());
+      gentrackwords.reserve(particles.size());
     }
 
     for (auto const& gencoll : gencollisions) {
@@ -1837,6 +1977,7 @@ struct DptDptFilterTracks {
       }
       if (!fullDerivedData) {
         gentracksinfo(pid);
+        gentrackwords(generatorTrackWord(pid));
       }
     }
     LOGF(DPTDPTFILTERLOGCOLLISIONS,
@@ -1849,7 +1990,7 @@ struct DptDptFilterTracks {
   }
 
   template <typename passedtracks>
-  void doFilterTracks(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo> const& collisions, passedtracks const& tracks)
+  void doFilterTracks(DptDptFilteredCollisions const& collisions, passedtracks const& tracks)
   {
     if (cfgOutDebugInfo) {
       debugstream.open("tracings.csv", std::ios::app);
@@ -1860,77 +2001,41 @@ struct DptDptFilterTracks {
     }
   }
 
-  void filterRecoWithPID(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksPID const& tracks)
+  void filterRecoWithPID(DptDptFilteredCollisions& collisions, DptDptAssociatedTracksPID const& tracks)
   {
     doFilterTracks(collisions, tracks);
   }
   PROCESS_SWITCH(DptDptFilterTracks, filterRecoWithPID, "Not stored derived data track filtering", false)
 
-  void filterRecoWithFullPID(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksFullPID const& tracks)
+  void filterRecoWithFullPID(DptDptFilteredCollisions& collisions, DptDptAssociatedTracksFullPID const& tracks)
   {
     doFilterTracks(collisions, tracks);
   }
   PROCESS_SWITCH(DptDptFilterTracks, filterRecoWithFullPID, "Not stored derived data track filtering", false)
 
-  void filterRecoWithPIDAmbiguous(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksPIDAmbiguous const& tracks)
-  {
-    doFilterTracks(collisions, tracks);
-  }
-  PROCESS_SWITCH(DptDptFilterTracks, filterRecoWithPIDAmbiguous, "Not stored derived data track filtering with ambiguous tracks check", false)
-
-  void filterRecoWithFullPIDAmbiguous(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksFullPIDAmbiguous const& tracks)
-  {
-    doFilterTracks(collisions, tracks);
-  }
-  PROCESS_SWITCH(DptDptFilterTracks, filterRecoWithFullPIDAmbiguous, "Not stored derived data track filtering with ambiguous tracks check", false)
-
-  void filterDetectorLevelWithPID(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksPIDDetLevel const& tracks, aod::McParticles const&)
+  void filterDetectorLevelWithPID(DptDptFilteredCollisions& collisions, DptDptAssociatedTracksPIDDetLevel const& tracks, aod::McParticles const&)
   {
     doFilterTracks(collisions, tracks);
   }
   PROCESS_SWITCH(DptDptFilterTracks, filterDetectorLevelWithPID, "Not stored derived data detector level track filtering", false)
 
-  void filterDetectorLevelWithFullPID(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksFullPIDDetLevel const& tracks, aod::McParticles const&)
+  void filterDetectorLevelWithFullPID(DptDptFilteredCollisions& collisions, DptDptAssociatedTracksFullPIDDetLevel const& tracks, aod::McParticles const&)
   {
     doFilterTracks(collisions, tracks);
   }
   PROCESS_SWITCH(DptDptFilterTracks, filterDetectorLevelWithFullPID, "Not stored derived data detector level track filtering", false)
 
-  void filterDetectorLevelWithPIDAmbiguous(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksPIDDetLevelAmbiguous const& tracks, aod::McParticles const&)
-  {
-    doFilterTracks(collisions, tracks);
-  }
-  PROCESS_SWITCH(DptDptFilterTracks, filterDetectorLevelWithPIDAmbiguous, "Not stored derived data detector level track filtering with ambiguous tracks check", false)
-
-  void filterDetectorLevelWithFullPIDAmbiguous(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo>& collisions, DptDptFullTracksFullPIDDetLevelAmbiguous const& tracks, aod::McParticles const&)
-  {
-    doFilterTracks(collisions, tracks);
-  }
-  PROCESS_SWITCH(DptDptFilterTracks, filterDetectorLevelWithFullPIDAmbiguous, "Not stored derived data detector level track filtering with ambiguous tracks check", false)
-
-  void filterRecoWithoutPID(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo> const& collisions, DptDptFullTracks const& tracks)
+  void filterRecoWithoutPID(DptDptFilteredCollisions const& collisions, DptDptAssociatedTracks const& tracks)
   {
     doFilterTracks(collisions, tracks);
   }
   PROCESS_SWITCH(DptDptFilterTracks, filterRecoWithoutPID, "Track filtering without PID information", true)
 
-  void filterRecoWithoutPIDAmbiguous(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo> const& collisions, DptDptFullTracksAmbiguous const& tracks)
-  {
-    doFilterTracks(collisions, tracks);
-  }
-  PROCESS_SWITCH(DptDptFilterTracks, filterRecoWithoutPIDAmbiguous, "Track filtering without PID information with ambiguous tracks check", false)
-
-  void filterDetectorLevelWithoutPID(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo> const& collisions, DptDptFullTracksDetLevel const& tracks, aod::McParticles const&)
+  void filterDetectorLevelWithoutPID(DptDptFilteredCollisions const& collisions, DptDptAssociatedTracksDetLevel const& tracks, aod::McParticles const&)
   {
     doFilterTracks(collisions, tracks);
   }
   PROCESS_SWITCH(DptDptFilterTracks, filterDetectorLevelWithoutPID, "Detector level track filtering without PID information", false)
-
-  void filterDetectorLevelWithoutPIDAmbiguous(soa::Join<aod::Collisions, aod::DptDptCFCollisionsInfo> const& collisions, DptDptFullTracksDetLevelAmbiguous const& tracks, aod::McParticles const&)
-  {
-    doFilterTracks(collisions, tracks);
-  }
-  PROCESS_SWITCH(DptDptFilterTracks, filterDetectorLevelWithoutPIDAmbiguous, "Detector level track filtering without PID information with ambiguous tracks check", false)
 
   void filterGenerated(soa::Join<aod::McCollisions, aod::DptDptCFGenCollisionsInfo> const& gencollisions, aod::McParticles const& particles)
   {
@@ -1960,7 +2065,7 @@ struct DptDptFilterTracks {
 };
 
 template <StrongDebugging outdebug, typename TrackObject>
-int8_t DptDptFilterTracks::trackIdentification(TrackObject const& track)
+int8_t DptDptFilterTracks::trackIdentification(TrackObject const& track, PIDSpeciesSelection& pidSpeciesSelection)
 {
   using namespace dptdptfilter;
 
@@ -1969,7 +2074,7 @@ int8_t DptDptFilterTracks::trackIdentification(TrackObject const& track)
     sp = 0;
   } else if (recoIdMethod == 1) {
     if constexpr (framework::has_type_v<aod::pidtpc_tiny::TPCNSigmaStorePi, typename TrackObject::all_columns> || framework::has_type_v<aod::pidtpc::TPCNSigmaPi, typename TrackObject::all_columns>) {
-      sp = pidselector.whichSpecies<outdebug>(track);
+      sp = pidSpeciesSelection.whichSpecies<outdebug>(track);
     } else {
       LOGF(fatal, "Track identification required but PID information not present");
     }
@@ -1977,19 +2082,19 @@ int8_t DptDptFilterTracks::trackIdentification(TrackObject const& track)
     if constexpr (framework::has_type_v<aod::mctracklabel::McParticleId, typename TrackObject::all_columns>) {
       switch (recoIdMethod) {
         case 2:
-          sp = identifyParticle(track.template mcParticle_as<aod::McParticles>());
+          sp = pidSpeciesSelection.whichTruthSpecies(track.template mcParticle_as<aod::McParticles>());
           break;
         case 3:
-          sp = identifyPrimaryParticle(track.template mcParticle_as<aod::McParticles>());
+          sp = pidSpeciesSelection.whichTruthPrimarySpecies(track.template mcParticle_as<aod::McParticles>());
           break;
         case 4:
-          sp = identifySecondaryParticle(track.template mcParticle_as<aod::McParticles>());
+          sp = pidSpeciesSelection.whichTruthSecondarySpecies(track.template mcParticle_as<aod::McParticles>());
           break;
         case 5:
-          sp = identifySecFromDecayParticle(track.template mcParticle_as<aod::McParticles>());
+          sp = pidSpeciesSelection.whichTruthSecFromDecaySpecies(track.template mcParticle_as<aod::McParticles>());
           break;
         case 6:
-          sp = identifySecFromMaterialParticle(track.template mcParticle_as<aod::McParticles>());
+          sp = pidSpeciesSelection.whichTruthSecFromMaterialSpecies(track.template mcParticle_as<aod::McParticles>());
           break;
         default:
           LOGF(fatal, "Track identification method %d not recognized. Fix it!", recoIdMethod);
@@ -2001,6 +2106,7 @@ int8_t DptDptFilterTracks::trackIdentification(TrackObject const& track)
   return sp;
 }
 
+/// \brief The default selection of a track, without the ambiguous tracks check: its track id, filling the histograms
 template <StrongDebugging outdebug, typename CollisionsObject, typename TrackObject>
 int8_t DptDptFilterTracks::selectTrack(TrackObject const& track)
 {
@@ -2011,30 +2117,123 @@ int8_t DptDptFilterTracks::selectTrack(TrackObject const& track)
 
   /* track selection */
   int8_t sp = -127;
-  if (acceptTrack<CollisionsObject>(track)) {
+  if (defaultTrackTypeSelection().template acceptsTrack<CollisionsObject>(track, true)) {
     /* the track has been accepted */
     /* let's identify it */
-    sp = trackIdentification<outdebug>(track);
-    if (!(sp < 0)) {
-      /* fill the species histograms */
-      fillTrackHistosAfterSelection(track, sp);
-      /* update species multiplicities */
-      if (track.sign() > 0) {
-        trkMultPos[sp]++;
-        /* positive tracks even pid */
-        sp = sp * 2;
-      } else if (track.sign() < 0) {
-        trkMultNeg[sp]++;
-        /* negative tracks odd pid */
-        sp = sp * 2 + 1;
-      }
+    sp = speciesTrackId(track, trackIdentification<outdebug>(track, defaultPIDSpeciesSelection()));
+  }
+  return sp;
+}
+
+/// \brief The track id of an accepted track from its species: even for positive tracks, odd for negative ones.
+/// Fills the histograms of the species and updates its multiplicities. A negative species is kept as it is
+template <typename TrackObject>
+int8_t DptDptFilterTracks::speciesTrackId(TrackObject const& track, int8_t sp)
+{
+  if (!(sp < 0)) {
+    /* fill the species histograms */
+    fillTrackHistosAfterSelection(track, sp);
+    /* update species multiplicities */
+    if (track.sign() > 0) {
+      trkMultPos[sp]++;
+      /* positive tracks even pid */
+      sp = sp * 2;
+    } else if (track.sign() < 0) {
+      trkMultNeg[sp]++;
+      /* negative tracks odd pid */
+      sp = sp * 2 + 1;
     }
   }
   return sp;
 }
 
-template <StrongDebugging outdebug, typename CollisionObjects, typename TrackObject>
-int8_t DptDptFilterTracks::selectTrackAmbiguousCheck(CollisionObjects const& collisions, TrackObject const& track)
+/// \brief The selection of the track in every variant: the track type selection of each accept flag and the
+/// species with each PID value, the latter only if a track type selection is passed
+/// \param defaultCollisionAccepted the collision is accepted by default: the histograms of the track filters are filled,
+/// and the debug information of the default identification is produced
+template <StrongDebugging outdebug, typename CollisionsObject, typename TrackObject>
+TrackVariantsSelection DptDptFilterTracks::selectTrackVariants(TrackObject const& track, bool ambiguous, bool defaultCollisionAccepted)
+{
+  TrackVariantsSelection selection;
+  selection.species.fill(-127);
+  bool inAcceptance = inTheAcceptance<CollisionsObject>(track);
+  for (std::size_t flag = 0; flag < trackTypeSelections.size(); ++flag) {
+    auto const& trackTypeSelection = trackTypeSelections[flag];
+    selection.qualityPassed[flag] = !trackTypeSelection.rejectsAmbiguousTrack(ambiguous) && inAcceptance && trackTypeSelection.matchesTrackType(track, defaultCollisionAccepted);
+    selection.anyQualityPassed = selection.anyQualityPassed || selection.qualityPassed[flag];
+  }
+  if (selection.anyQualityPassed) {
+    for (std::size_t k = 0; k < pidSpeciesSelections.size(); ++k) {
+      if constexpr (outdebug == kDEBUG) {
+        /* the debug information only for the default identification of the default accepted tracks */
+        if (k == 0 && defaultCollisionAccepted && selection.qualityPassed[0]) {
+          selection.species[k] = trackIdentification<kDEBUG>(track, pidSpeciesSelections[k]);
+          continue;
+        }
+      }
+      selection.species[k] = trackIdentification<kNODEBUG>(track, pidSpeciesSelections[k]);
+    }
+  }
+  return selection;
+}
+
+/// \brief The default track id of a track of a collision accepted by default, filling the histograms:
+/// -1 if rejected as ambiguous, -127 if not accepted, negative if not identified or excluded
+template <typename TrackObject>
+int8_t DptDptFilterTracks::defaultTrackId(TrackObject const& track, TrackVariantsSelection const& selection, bool ambiguous)
+{
+  if (defaultTrackTypeSelection().rejectsAmbiguousTrack(ambiguous)) {
+    return -1;
+  }
+  /* before track selection */
+  fillTrackHistosBeforeSelection(track);
+  int8_t sp = -127;
+  if (selection.qualityPassed[0]) {
+    sp = speciesTrackId(track, selection.species[0]);
+  }
+  return sp;
+}
+
+/// \brief The track word: the species with each PID value and the accept flag of each track type selection
+uint64_t DptDptFilterTracks::trackWord(TrackVariantsSelection const& selection, bool negative) const
+{
+  using o2::analysis::cutvariants::CutKind;
+  using o2::analysis::cutvariants::CutRegistry;
+  using o2::analysis::cutvariants::TrackWord;
+
+  if (!selection.anyQualityPassed) {
+    return 0;
+  }
+  uint64_t qualityMask = 0;
+  for (int v = 0; v < CutRegistry::nVariants(); ++v) {
+    if ((v == 0 || CutRegistry::variantKind(v) == CutKind::TrackQuality) && selection.qualityPassed[CutRegistry::flagOfVariant(v)]) {
+      qualityMask |= uint64_t{1} << v;
+    }
+  }
+  /* species code: species index plus one, 0 if not identified or excluded */
+  std::array<int, CutRegistry::MaxPidVariants + 1> speciesCodes{};
+  for (std::size_t k = 0; k < pidSpeciesSelections.size(); ++k) {
+    speciesCodes[k] = (selection.species[k] < 0) ? 0 : selection.species[k] + 1;
+  }
+  return TrackWord::encode(qualityMask, speciesCodes, negative);
+}
+
+/// \brief The track word of a generated particle from its track id: the same species and acceptance in every variant
+uint64_t DptDptFilterTracks::generatorTrackWord(int8_t pid) const
+{
+  using o2::analysis::cutvariants::TrackWord;
+
+  if (pid < 0) {
+    return 0;
+  }
+  /* even track ids for positive particles, odd for negative ones */
+  return TrackWord::encodeIdentical(pid / 2 + 1, (pid % 2) == 1);
+}
+
+/// \brief Whether the track is ambiguous: compatible with more than one collision, or with another one than its own
+/// \param fillHistograms fill the ambiguous tracks histograms
+template <typename CollisionObjects, typename TrackObject>
+bool DptDptFilterTracks::isAmbiguousTrack(CollisionObjects const& collisions, TrackObject const& track, bool fillHistograms)
 {
   enum AmbiguityTypes {
     kNoAmbiguous = 0,             /* no ambiguous track */
@@ -2045,52 +2244,47 @@ int8_t DptDptFilterTracks::selectTrackAmbiguousCheck(CollisionObjects const& col
   bool ambiguoustrack = false;
   AmbiguityTypes ambtracktype = kNoAmbiguous;
   std::vector<double> zvertexes{};
-  /* ambiguous tracks checks if required */
-  if constexpr (has_type_v<aod::track_association::CollisionIds, typename TrackObject::all_columns>) {
-    if (track.compatibleCollIds().size() > 0) {
-      if (track.compatibleCollIds().size() == 1) {
-        if (track.collisionId() != track.compatibleCollIds()[0]) {
-          /* ambiguous track! */
-          ambiguoustrack = true;
-          /* in principle we should not be here because the track is associated to two collisions at least */
-          ambtracktype = kOnePossibilityDifferent;
-          zvertexes.push_back(collisions.iteratorAt(track.collisionId()).posZ());
-          zvertexes.push_back(collisions.iteratorAt(track.compatibleCollIds()[0]).posZ());
-        } else {
-          /* we consider the track as no ambiguous */
-          ambtracktype = kOnePossibilitySame;
-        }
-      } else {
+  /* the compatible collisions of the track */
+  static_assert(has_type_v<aod::track_association::CollisionIds, typename TrackObject::all_columns>, "The tracks need their compatible collisions");
+  if (track.compatibleCollIds().size() > 0) {
+    if (track.compatibleCollIds().size() == 1) {
+      if (track.collisionId() != track.compatibleCollIds()[0]) {
         /* ambiguous track! */
         ambiguoustrack = true;
-        ambtracktype = kMoreThanOnePossibility;
-        /* the track is associated to more than one collision */
-        for (const auto& collIdx : track.compatibleCollIds()) {
-          zvertexes.push_back(collisions.iteratorAt(collIdx).posZ());
-        }
+        /* in principle we should not be here because the track is associated to two collisions at least */
+        ambtracktype = kOnePossibilityDifferent;
+        zvertexes.push_back(collisions.iteratorAt(track.collisionId()).posZ());
+        zvertexes.push_back(collisions.iteratorAt(track.compatibleCollIds()[0]).posZ());
+      } else {
+        /* we consider the track as no ambiguous */
+        ambtracktype = kOnePossibilitySame;
+      }
+    } else {
+      /* ambiguous track! */
+      ambiguoustrack = true;
+      ambtracktype = kMoreThanOnePossibility;
+      /* the track is associated to more than one collision */
+      for (const auto& collIdx : track.compatibleCollIds()) {
+        zvertexes.push_back(collisions.iteratorAt(collIdx).posZ());
       }
     }
   }
 
-  float multiplicityClass = (track.template collision_as<CollisionObjects>()).centmult();
-  if (ambiguoustrack) {
-    /* keep track of ambiguous tracks */
+  if (fillHistograms) {
+    float multiplicityClass = (track.template collision_as<CollisionObjects>()).centmult();
     fhAmbiguousTrackType->Fill(ambtracktype, multiplicityClass);
-    fhAmbiguousTrackPt->Fill(track.pt(), multiplicityClass);
-    fhAmbiguityDegree->Fill(zvertexes.size(), multiplicityClass);
-    if (ambtracktype == kOnePossibilityDifferent) {
-      fhCompatibleCollisionsZVtxRms->Fill(-computeRMS(zvertexes), multiplicityClass);
-    } else {
-      fhCompatibleCollisionsZVtxRms->Fill(computeRMS(zvertexes), multiplicityClass);
+    if (ambiguoustrack) {
+      /* keep track of ambiguous tracks */
+      fhAmbiguousTrackPt->Fill(track.pt(), multiplicityClass);
+      fhAmbiguityDegree->Fill(zvertexes.size(), multiplicityClass);
+      if (ambtracktype == kOnePossibilityDifferent) {
+        fhCompatibleCollisionsZVtxRms->Fill(-computeRMS(zvertexes), multiplicityClass);
+      } else {
+        fhCompatibleCollisionsZVtxRms->Fill(computeRMS(zvertexes), multiplicityClass);
+      }
     }
-    return -1;
-  } else {
-    if (checkAmbiguousTracks) {
-      /* feedback of no ambiguous tracks only if checks required */
-      fhAmbiguousTrackType->Fill(ambtracktype, multiplicityClass);
-    }
-    return selectTrack<outdebug, CollisionObjects>(track);
   }
+  return ambiguoustrack;
 }
 
 template <typename TrackObject>
@@ -2135,35 +2329,35 @@ template <typename ParticleObject>
 inline int8_t DptDptFilterTracks::identifyParticle(ParticleObject const& particle)
 {
   using namespace dptdptfilter;
-  return pidselector.whichTruthSpecies(particle);
+  return defaultPIDSpeciesSelection().whichTruthSpecies(particle);
 }
 
 template <typename ParticleObject>
 inline int8_t DptDptFilterTracks::identifyPrimaryParticle(ParticleObject const& particle)
 {
   using namespace dptdptfilter;
-  return pidselector.whichTruthPrimarySpecies(particle);
+  return defaultPIDSpeciesSelection().whichTruthPrimarySpecies(particle);
 }
 
 template <typename ParticleObject>
 inline int8_t DptDptFilterTracks::identifySecondaryParticle(ParticleObject const& particle)
 {
   using namespace dptdptfilter;
-  return pidselector.whichTruthSecondarySpecies(particle);
+  return defaultPIDSpeciesSelection().whichTruthSecondarySpecies(particle);
 }
 
 template <typename ParticleObject>
 inline int8_t DptDptFilterTracks::identifySecFromDecayParticle(ParticleObject const& particle)
 {
   using namespace dptdptfilter;
-  return pidselector.whichTruthSecFromDecaySpecies(particle);
+  return defaultPIDSpeciesSelection().whichTruthSecFromDecaySpecies(particle);
 }
 
 template <typename ParticleObject>
 inline int8_t DptDptFilterTracks::identifySecFromMaterialParticle(ParticleObject const& particle)
 {
   using namespace dptdptfilter;
-  return pidselector.whichTruthSecFromMaterialSpecies(particle);
+  return defaultPIDSpeciesSelection().whichTruthSecFromMaterialSpecies(particle);
 }
 
 template <typename ParticleObject, typename MCCollisionObject>

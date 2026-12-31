@@ -177,23 +177,7 @@ struct ParticleOriginAnalysis {
 
     /* self configure the desired species */
     o2::analysis::dptdptfilter::PIDSpeciesSelection pidselector;
-    std::vector<std::string> cfgnames = {"cfgElectronPIDSelection", "cfgMuonPIDSelection", "cfgPionPIDSelection", "cfgKaonPIDSelection", "cfgProtonPIDSelection", "cfgDeuteronPIDSelection"};
-    for (uint i = 0; i < cfgnames.size(); ++i) {
-      auto includeIt = [&pidselector, &initContext](int spid, const auto& name) {
-        bool mUseIt = false;
-        bool mExcludeIt = false;
-        if (getTaskOptionValue(initContext, "dpt-dpt-filter-tracks", TString::Format("%s.mUseIt", name.c_str()).Data(), mUseIt, false) &&
-            getTaskOptionValue(initContext, "dpt-dpt-filter-tracks", TString::Format("%s.mExclude", name.c_str()).Data(), mExcludeIt, false)) {
-          if (mUseIt && !mExcludeIt) {
-            auto cfg = new o2::analysis::TrackSelectionPIDCfg();
-            cfg->mUseIt = true;
-            cfg->mExclude = false;
-            pidselector.addSpecies(spid, cfg);
-          }
-        }
-      };
-      includeIt(i, cfgnames[i]);
-    }
+    o2::analysis::dptdptfilter::addFilterTracksAnalysedSpecies(initContext, pidselector);
     uint nspecies = pidselector.getNSpecies();
     if (nspecies == 0) {
       /* unidentified analysis */

@@ -24,6 +24,7 @@
 #include "Common/CCDB/TriggerAliases.h"
 #include "Common/Core/MetadataHelper.h"
 #include "Common/Core/RecoDecay.h"
+#include "Common/Core/TableHelper.h"
 #include "Common/Core/TrackSelection.h"
 #include "Common/Core/TrackSelectionDefaults.h"
 #include "Common/DataModel/Centrality.h"
@@ -64,6 +65,7 @@
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -575,10 +577,6 @@ static constexpr o2::aod::track::TrackSelectionFlags::flagtype TrackSelectionTPC
 static constexpr o2::aod::track::TrackSelectionFlags::flagtype TrackSelectionDCA =
   o2::aod::track::TrackSelectionFlags::kDCAz | o2::aod::track::TrackSelectionFlags::kDCAxy;
 
-struct DptDptTrackSelection; // forward struct declaration
-int tracktype = 1;
-std::vector<DptDptTrackSelection*> trackFilters = {}; // the vector of track selectors
-
 struct DptDptTrackSelection {
   /* disable copying and assignment explicitly */
   DptDptTrackSelection(const DptDptTrackSelection&) = delete;
@@ -616,8 +614,20 @@ struct DptDptTrackSelection {
     requirePvContributor = pvc;
   }
 
+  /// \brief Whether the track is selected, filling the histogram of the selected tracks
   template <typename TrackObject>
   bool isSelected(TrackObject const& track) const
+  {
+    if (passes(track)) {
+      passedHistogram->Fill(track.pt());
+      return true;
+    }
+    return false;
+  }
+
+  /// \brief Whether the track passes the selection, without filling any histogram
+  template <typename TrackObject>
+  bool passes(TrackObject const& track) const
   {
     if (stdTrackSelection->IsSelected(track)) {
       auto checkDca2Dcut = [&](auto const& track) {
@@ -649,17 +659,22 @@ struct DptDptTrackSelection {
           return false;
         }
       }
-      passedHistogram->Fill(track.pt());
       return true;
     } else {
       return false;
     }
   }
 
-  static void initializeTrackSelection(TrackSelectionTuneCfg& tune, TList* outputList)
+  /// \brief The track filters of a track type, with the given tuning
+  /// \param nameSuffix appended to the names of the filters histograms: empty for the default track type selection
+  static std::vector<DptDptTrackSelection*> createTrackFilters(int trackType, TrackSelectionTuneCfg const& tune, TList* outputList, std::string const& nameSuffix)
   {
-    auto addTrackFilter = [](auto filter) {
+    std::vector<DptDptTrackSelection*> trackFilters;
+    auto addTrackFilter = [&trackFilters](auto filter) {
       trackFilters.push_back(filter);
+    };
+    auto filterName = [&nameSuffix](const char* name) {
+      return std::string(name) + nameSuffix;
     };
     auto highQualityTpcTrack = [](TList* outList, const char* name) {
       DptDptTrackSelection* tpcTrack = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outList, name);
@@ -678,23 +693,23 @@ struct DptDptTrackSelection {
       itsTrack->stdTrackSelection->SetMaxDcaXYPtDep([](float pt) { return 0.004f + 0.013f / pt; });
       return itsTrack;
     };
-    switch (tracktype) {
+    switch (trackType) {
       case 1: { /* Run2 global track */
-        DptDptTrackSelection* globalRun2 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, "TType1Global");
+        DptDptTrackSelection* globalRun2 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, filterName("TType1Global").c_str());
         globalRun2->stdTrackSelection->SetTrackType(o2::aod::track::Run2Track); // Run 2 track asked by default
         globalRun2->stdTrackSelection->SetMaxChi2PerClusterTPC(2.5f);
-        DptDptTrackSelection* globalSDDRun2 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionSDD()), outputList, "TType1Sdd");
+        DptDptTrackSelection* globalSDDRun2 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionSDD()), outputList, filterName("TType1Sdd").c_str());
         globalSDDRun2->stdTrackSelection->SetTrackType(o2::aod::track::Run2Track); // Run 2 track asked by default
         globalSDDRun2->stdTrackSelection->SetMaxChi2PerClusterTPC(2.5f);
         addTrackFilter(globalRun2);
         addTrackFilter(globalSDDRun2);
       } break;
       case 3: { /* Run3 track */
-        DptDptTrackSelection* globalRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, "TType3Global");
+        DptDptTrackSelection* globalRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, filterName("TType3Global").c_str());
         globalRun3->stdTrackSelection->SetTrackType(o2::aod::track::TrackTypeEnum::Track);
         globalRun3->stdTrackSelection->ResetITSRequirements();
         globalRun3->stdTrackSelection->SetRequireHitsInITSLayers(1, {0, 1, 2});
-        DptDptTrackSelection* globalSDDRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, "TType3Sdd");
+        DptDptTrackSelection* globalSDDRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, filterName("TType3Sdd").c_str());
         globalSDDRun3->stdTrackSelection->SetTrackType(o2::aod::track::TrackTypeEnum::Track);
         globalSDDRun3->stdTrackSelection->ResetITSRequirements();
         globalSDDRun3->stdTrackSelection->SetRequireNoHitsInITSLayers({0, 1, 2});
@@ -703,7 +718,7 @@ struct DptDptTrackSelection {
         addTrackFilter(globalSDDRun3);
       } break;
       case 5: { /* Run2 TPC only track */
-        DptDptTrackSelection* tpcOnly = new DptDptTrackSelection(new TrackSelection, outputList, "TType5");
+        DptDptTrackSelection* tpcOnly = new DptDptTrackSelection(new TrackSelection, outputList, filterName("TType5").c_str());
         tpcOnly->stdTrackSelection->SetTrackType(o2::aod::track::Run2Track); // Run 2 track asked by default
         tpcOnly->stdTrackSelection->SetMinNClustersTPC(50);
         tpcOnly->stdTrackSelection->SetMaxChi2PerClusterTPC(4);
@@ -713,7 +728,7 @@ struct DptDptTrackSelection {
         addTrackFilter(tpcOnly);
       } break;
       case 7: { /* Run3 TPC only track */
-        DptDptTrackSelection* tpcOnly = new DptDptTrackSelection(new TrackSelection, outputList, "TType7");
+        DptDptTrackSelection* tpcOnly = new DptDptTrackSelection(new TrackSelection, outputList, filterName("TType7").c_str());
         tpcOnly->stdTrackSelection->SetTrackType(o2::aod::track::TrackTypeEnum::Track);
         tpcOnly->stdTrackSelection->SetMinNClustersTPC(50);
         tpcOnly->stdTrackSelection->SetMaxChi2PerClusterTPC(4);
@@ -723,12 +738,12 @@ struct DptDptTrackSelection {
         addTrackFilter(tpcOnly);
       } break;
       case 10: { /* Run3 track primary vertex contributor */
-        DptDptTrackSelection* globalRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, "TType10Global");
+        DptDptTrackSelection* globalRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, filterName("TType10Global").c_str());
         globalRun3->stdTrackSelection->SetTrackType(o2::aod::track::TrackTypeEnum::Track);
         globalRun3->stdTrackSelection->ResetITSRequirements();
         globalRun3->stdTrackSelection->SetRequireHitsInITSLayers(1, {0, 1, 2});
         globalRun3->setRequirePvContributor(true);
-        DptDptTrackSelection* globalSDDRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, "TType10Sdd");
+        DptDptTrackSelection* globalSDDRun3 = new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelection()), outputList, filterName("TType10Sdd").c_str());
         globalSDDRun3->stdTrackSelection->SetTrackType(o2::aod::track::TrackTypeEnum::Track);
         globalSDDRun3->stdTrackSelection->ResetITSRequirements();
         globalSDDRun3->stdTrackSelection->SetRequireNoHitsInITSLayers({0, 1, 2});
@@ -738,72 +753,72 @@ struct DptDptTrackSelection {
         addTrackFilter(globalSDDRun3);
       } break;
       case 30: { /* Run 3 default global track: kAny on 3 IB layers of ITS */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, "TType30"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, filterName("TType30").c_str()));
       } break;
       case 31: { /* Run 3 global track: kTwo on 3 IB layers of ITS */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, "TType31"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, filterName("TType31").c_str()));
       } break;
       case 32: { /* Run 3 global track: kAny on all 7 layers of ITS */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, "TType32"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, filterName("TType32").c_str()));
       } break;
       case 33: { /* Run 3 global track: kAll on all 7 layers of ITS */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, "TType33"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::Default)), outputList, filterName("TType33").c_str()));
       } break;
       case 40: { /* Run 3 global track: kAny on 3 IB layers of ITS, tighter DCAxy */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, "TType40"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, filterName("TType40").c_str()));
       } break;
       case 41: { /* Run 3 global track: kTwo on 3 IB layers of ITS, tighter DCAxy */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, "TType41"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, filterName("TType41").c_str()));
       } break;
       case 42: { /* Run 3 global track: kAny on all 7 layers of ITS, tighter DCAxy */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, "TType42"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, filterName("TType42").c_str()));
       } break;
       case 43: { /* Run 3 global track: kAll on all 7 layers of ITS, tighter DCAxy */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, "TType43"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), outputList, filterName("TType43").c_str()));
       } break;
       case 50: { /* Run 3 global track: kAny on 3 IB layers of ITS, tighter DCAxy, tighter pT dep DCAz */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType50"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType50").c_str()));
       } break;
       case 51: { /* Run 3 global track: kTwo on 3 IB layers of ITS, tighter DCAxy, tighter pT dep DCAz */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType51"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType51").c_str()));
       } break;
       case 52: { /* Run 3 global track: kAny on all 7 layers of ITS, tighter DCAxy, tighter pT dep DCAz */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType52"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType52").c_str()));
       } break;
       case 53: { /* Run 3 global track: kAll on all 7 layers of ITS, tighter DCAxy, tighter pT dep DCAz */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType53"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType53").c_str()));
       } break;
       case 60: { /* Run 3 global track: kAny on 3 IB layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus TPC+TOF only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType60Global"));
-        addTrackFilter(highQualityTpcTrack(outputList, "TType60Tpc"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType60Global").c_str()));
+        addTrackFilter(highQualityTpcTrack(outputList, filterName("TType60Tpc").c_str()));
       } break;
       case 61: { /* Run 3 global track: kTwo on 3 IB layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus TPC+TOF only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType61Global"));
-        addTrackFilter(highQualityTpcTrack(outputList, "TType61Tpc"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType61Global").c_str()));
+        addTrackFilter(highQualityTpcTrack(outputList, filterName("TType61Tpc").c_str()));
       } break;
       case 62: { /* Run 3 global track: kAny on all 7 layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus TPC+TOF only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType62Global"));
-        addTrackFilter(highQualityTpcTrack(outputList, "TType62Tpc"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType62Global").c_str()));
+        addTrackFilter(highQualityTpcTrack(outputList, filterName("TType62Tpc").c_str()));
       } break;
       case 63: { /* Run 3 global track: kAll on all 7 layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus TPC+TOF only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType63Global"));
-        addTrackFilter(highQualityTpcTrack(outputList, "TType63Tpc"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType63Global").c_str()));
+        addTrackFilter(highQualityTpcTrack(outputList, filterName("TType63Tpc").c_str()));
       } break;
       case 70: { /* Run 3 global track: kAny on 3 IB layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus ITS only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType70Global"));
-        addTrackFilter(highQualityItsOnlyTrack(outputList, "TType70Its"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType70Global").c_str()));
+        addTrackFilter(highQualityItsOnlyTrack(outputList, filterName("TType70Its").c_str()));
       } break;
       case 71: { /* Run 3 global track: kTwo on 3 IB layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus ITS only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType71Global"));
-        addTrackFilter(highQualityItsOnlyTrack(outputList, "TType71Its"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSibTwo, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType71Global").c_str()));
+        addTrackFilter(highQualityItsOnlyTrack(outputList, filterName("TType71Its").c_str()));
       } break;
       case 72: { /* Run 3 global track: kAny on all 7 layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus ITS only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType72Global"));
-        addTrackFilter(highQualityItsOnlyTrack(outputList, "TType72Its"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSallAny, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType72Global").c_str()));
+        addTrackFilter(highQualityItsOnlyTrack(outputList, filterName("TType72Its").c_str()));
       } break;
       case 73: { /* Run 3 global track: kAll on all 7 layers of ITS, tighter DCAxy, tighter pT dep DCAz, plus ITS only tracks */
-        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, "TType73Global"));
-        addTrackFilter(highQualityItsOnlyTrack(outputList, "TType73Its"));
+        addTrackFilter(new DptDptTrackSelection(new TrackSelection(getGlobalTrackSelectionRun3ITSMatch(TrackSelection::GlobalTrackRun3ITSMatching::Run3ITSall7Layers, TrackSelection::GlobalTrackRun3DCAxyCut::ppPass3)), [](float pt) { return 0.004f + 0.013f / pt; }, outputList, filterName("TType73Global").c_str()));
+        addTrackFilter(highQualityItsOnlyTrack(outputList, filterName("TType73Its").c_str()));
       } break;
       default:
         break;
@@ -826,12 +841,12 @@ struct DptDptTrackSelection {
         }
         if (tune.mUseDCAxy) {
           /* DCAxy is tricky due to how the pT dependence is implemented */
-          filter->stdTrackSelection->SetMaxDcaXYPtDep([&tune](float) { return tune.mDCAxy; });
+          filter->stdTrackSelection->SetMaxDcaXYPtDep([maxDcaXY = tune.mDCAxy](float) { return maxDcaXY; });
           filter->setMaxDcaXY(tune.mDCAxy);
         }
         if (tune.mUseDCAz) {
           /* DCAz is tricky due to how the pT dependence is implemented */
-          filter->setMaxDcazPtDep([&tune](float) { return tune.mDCAz; });
+          filter->setMaxDcazPtDep([maxDcaZ = tune.mDCAz](float) { return maxDcaZ; });
           filter->setMaxDcaZ(tune.mDCAz);
         }
         if (tune.mUseFractionTpcSharedClusters) {
@@ -839,6 +854,7 @@ struct DptDptTrackSelection {
         }
       }
     }
+    return trackFilters;
   }
 
   float maxDCAxy = 1e6;
@@ -1673,29 +1689,6 @@ struct TpcExcludeTrack {
   TF1* negativeUpCut = nullptr;
 };
 
-template <typename TrackObject>
-inline bool matchTrackType(TrackObject const& track)
-{
-  if (tracktype == TrackTypePWGMM) {
-    // under tests MM track selection
-    // see: https://indico.cern.ch/event/1383788/contributions/5816953/attachments/2805905/4896281/TrackSel_GlobalTracks_vs_MMTrackSel.pdf
-    // it should be equivalent to this
-    //       (track.passedDCAxy && track.passedDCAz && track.passedGoldenChi2) &&
-    //       (track.passedITSNCls && track.passedITSChi2NDF && track.passedITSHits) &&
-    //       (!track.hasTPC || (track.passedTPCNCls && track.passedTPCChi2NDF && track.passedTPCCrossedRowsOverNCls));
-    return track.hasITS() && ((track.trackCutFlag() & TrackSelectionITS) == TrackSelectionITS) &&
-           (!track.hasTPC() || ((track.trackCutFlag() & TrackSelectionTPC) == TrackSelectionTPC)) &&
-           ((track.trackCutFlag() & TrackSelectionDCA) == TrackSelectionDCA);
-  } else {
-    for (auto const& filter : trackFilters) {
-      if (filter->isSelected(track)) {
-        return true;
-      }
-    }
-    return false;
-  }
-}
-
 /// \brief Checks if the passed track is within the acceptance conditions of the analysis
 /// \param track the track of interest
 /// \return true if the track is in the acceptance, otherwise false
@@ -1734,20 +1727,6 @@ inline bool inTheAcceptance(TrackObject const& track)
 
   if (ptlow < track.pt() && track.pt() < ptup && etalow < track.eta() && track.eta() < etaup) {
     return !tpcExcluder.exclude(track);
-  }
-  return false;
-}
-
-/// \brief Accepts or not the passed track
-/// \param track the track of interest
-/// \return true if the track is accepted, otherwise false
-template <typename CollisionsObject, typename TrackObject>
-inline bool acceptTrack(TrackObject const& track)
-{
-  if (inTheAcceptance<CollisionsObject>(track)) {
-    if (matchTrackType(track)) {
-      return true;
-    }
   }
   return false;
 }
@@ -2154,6 +2133,201 @@ struct PIDSpeciesSelection {
   std::vector<TH1*> tofnsigmasshiftpos{spnames.size(), nullptr};
   std::vector<TH1*> tofnsigmasshiftneg{spnames.size(), nullptr};
 };
+
+//////////////////////////////////////////////////////////////////////////////////
+/// Track selection configuration, with the options with systematic variants
+//////////////////////////////////////////////////////////////////////////////////
+
+/* The tuning of the track type selection: each option is configured as "default;variant1;...". An empty
+   value is not set: the value of the track type applies. The DCAxy and DCAz limits are tied: they have
+   the same number of values and the k-th DCA variant takes the k-th value of both. */
+inline constexpr char TrackSelectionTuneNotSet[] = "";
+inline constexpr char TuneItsClustersName[] = "cfgTuneTrackSelection.itsClusters";
+inline constexpr char TuneTpcClustersName[] = "cfgTuneTrackSelection.tpcClusters";
+inline constexpr char TuneTpcCrossedRowsName[] = "cfgTuneTrackSelection.tpcCrossedRows";
+inline constexpr char TuneTpcCrossedRowsOverFindableClustersName[] = "cfgTuneTrackSelection.tpcCrossedRowsOverFindableClusters";
+inline constexpr char TuneTpcSharedClustersFractionName[] = "cfgTuneTrackSelection.tpcSharedClustersFraction";
+inline constexpr char TuneDcaXYName[] = "cfgTuneTrackSelection.dcaXY";
+inline constexpr char TuneDcaZName[] = "cfgTuneTrackSelection.dcaZ";
+inline constexpr char TuneDcaLockstep[] = "cfgTuneTrackSelection.dca";
+
+/// \brief The tuning of the track type selection, with its systematic variants. Owned by dpt-dpt-filter-tracks
+struct DptDptTrackSelectionTune : o2::framework::ConfigurableGroup {
+  std::string prefix = "cfgTuneTrackSelection";
+  /// minimum number of ITS clusters, requiring a hit in any of the three inner layers
+  o2::analysis::cutvariants::Cut<std::optional<int>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneItsClustersName, TrackSelectionTuneNotSet> itsClusters;
+  /// minimum number of TPC clusters
+  o2::analysis::cutvariants::Cut<std::optional<int>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneTpcClustersName, TrackSelectionTuneNotSet> tpcClusters;
+  /// minimum number of TPC crossed rows
+  o2::analysis::cutvariants::Cut<std::optional<int>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneTpcCrossedRowsName, TrackSelectionTuneNotSet> tpcCrossedRows;
+  /// minimum ratio of TPC crossed rows over findable clusters
+  o2::analysis::cutvariants::Cut<std::optional<float>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneTpcCrossedRowsOverFindableClustersName, TrackSelectionTuneNotSet> tpcCrossedRowsOverFindableClusters;
+  /// maximum fraction of TPC shared clusters
+  o2::analysis::cutvariants::Cut<std::optional<float>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneTpcSharedClustersFractionName, TrackSelectionTuneNotSet> tpcSharedClustersFraction;
+  /// maximum DCA in the transverse plane, in cm, tied to dcaZ
+  o2::analysis::cutvariants::Cut<std::optional<float>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneDcaXYName, TrackSelectionTuneNotSet, 0, TuneDcaLockstep> dcaXY;
+  /// maximum DCA along the beam axis, in cm, tied to dcaXY
+  o2::analysis::cutvariants::Cut<std::optional<float>, o2::analysis::cutvariants::CutKind::TrackQuality, TuneDcaZName, TrackSelectionTuneNotSet, 0, TuneDcaLockstep> dcaZ;
+};
+
+/* The ambiguous tracks option: each value is "reject" (the tracks compatible with more than one
+   collision, or with another one, are rejected) or "allow" */
+inline constexpr char AmbiguousTracksOptionName[] = "cfgAmbiguousTracks";
+inline constexpr char AmbiguousTracksOptionDefault[] = "reject";
+inline constexpr char AmbiguousTracksReject[] = "reject";
+inline constexpr char AmbiguousTracksAllow[] = "allow";
+
+/// \brief The ambiguous tracks option, with its systematic variants. Owned by dpt-dpt-filter-tracks
+using AmbiguousTracksOption = o2::analysis::cutvariants::Cut<std::string, o2::analysis::cutvariants::CutKind::TrackQuality, AmbiguousTracksOptionName, AmbiguousTracksOptionDefault>;
+
+//////////////////////////////////////////////////////////////////////////////////
+/// PID configuration, with its systematic variants
+//////////////////////////////////////////////////////////////////////////////////
+
+/* The PID selection of each species: single values (fixed) and a table of nsigmas windows with
+   variants. The rows are the TPC and TOF lower and upper limits, the columns the six hypotheses; each
+   cell is "default;variant1;...". The entry of the species itself is its accept window, the others
+   are its reject bands. The PID variants are tied: every species in use has the same number of values,
+   and the k-th PID variant takes the k-th value of all of them, each with its own values. */
+inline constexpr char PidFalse[] = "false";
+inline constexpr char PidTrue[] = "true";
+inline constexpr char PidPThresholdDefault[] = "0";
+inline constexpr char PidPtMinDefault[] = "0.2";
+inline constexpr char PidPtMaxDefault[] = "2";
+inline const std::vector<std::string> PidNSigmasRowLabels = {"tpcMin", "tpcMax", "tofMin", "tofMax"};
+inline const std::vector<std::string> PidHypothesesColumnLabels = {"e", "mu", "pi", "ka", "p", "d"};
+inline const std::string PidNSigmasDefault[4][6] = {{"0", "0", "-3", "-3", "-3", "-3"},
+                                                    {"0", "0", "3", "3", "3", "3"},
+                                                    {"0", "0", "-3", "-3", "-3", "-3"},
+                                                    {"0", "0", "3", "3", "3", "3"}};
+
+struct ElectronPIDSelectionNames {
+  static constexpr char UseIt[] = "cfgElectronPIDSelection.useIt";
+  static constexpr char Exclude[] = "cfgElectronPIDSelection.exclude";
+  static constexpr char PThreshold[] = "cfgElectronPIDSelection.pThreshold";
+  static constexpr char RequireTOF[] = "cfgElectronPIDSelection.requireTOF";
+  static constexpr char TwoDCut[] = "cfgElectronPIDSelection.twoDCut";
+  static constexpr char PtMin[] = "cfgElectronPIDSelection.ptMin";
+  static constexpr char PtMax[] = "cfgElectronPIDSelection.ptMax";
+  static constexpr char NSigmas[] = "cfgElectronPIDSelection.nSigmas";
+};
+struct MuonPIDSelectionNames {
+  static constexpr char UseIt[] = "cfgMuonPIDSelection.useIt";
+  static constexpr char Exclude[] = "cfgMuonPIDSelection.exclude";
+  static constexpr char PThreshold[] = "cfgMuonPIDSelection.pThreshold";
+  static constexpr char RequireTOF[] = "cfgMuonPIDSelection.requireTOF";
+  static constexpr char TwoDCut[] = "cfgMuonPIDSelection.twoDCut";
+  static constexpr char PtMin[] = "cfgMuonPIDSelection.ptMin";
+  static constexpr char PtMax[] = "cfgMuonPIDSelection.ptMax";
+  static constexpr char NSigmas[] = "cfgMuonPIDSelection.nSigmas";
+};
+struct PionPIDSelectionNames {
+  static constexpr char UseIt[] = "cfgPionPIDSelection.useIt";
+  static constexpr char Exclude[] = "cfgPionPIDSelection.exclude";
+  static constexpr char PThreshold[] = "cfgPionPIDSelection.pThreshold";
+  static constexpr char RequireTOF[] = "cfgPionPIDSelection.requireTOF";
+  static constexpr char TwoDCut[] = "cfgPionPIDSelection.twoDCut";
+  static constexpr char PtMin[] = "cfgPionPIDSelection.ptMin";
+  static constexpr char PtMax[] = "cfgPionPIDSelection.ptMax";
+  static constexpr char NSigmas[] = "cfgPionPIDSelection.nSigmas";
+};
+struct KaonPIDSelectionNames {
+  static constexpr char UseIt[] = "cfgKaonPIDSelection.useIt";
+  static constexpr char Exclude[] = "cfgKaonPIDSelection.exclude";
+  static constexpr char PThreshold[] = "cfgKaonPIDSelection.pThreshold";
+  static constexpr char RequireTOF[] = "cfgKaonPIDSelection.requireTOF";
+  static constexpr char TwoDCut[] = "cfgKaonPIDSelection.twoDCut";
+  static constexpr char PtMin[] = "cfgKaonPIDSelection.ptMin";
+  static constexpr char PtMax[] = "cfgKaonPIDSelection.ptMax";
+  static constexpr char NSigmas[] = "cfgKaonPIDSelection.nSigmas";
+};
+struct ProtonPIDSelectionNames {
+  static constexpr char UseIt[] = "cfgProtonPIDSelection.useIt";
+  static constexpr char Exclude[] = "cfgProtonPIDSelection.exclude";
+  static constexpr char PThreshold[] = "cfgProtonPIDSelection.pThreshold";
+  static constexpr char RequireTOF[] = "cfgProtonPIDSelection.requireTOF";
+  static constexpr char TwoDCut[] = "cfgProtonPIDSelection.twoDCut";
+  static constexpr char PtMin[] = "cfgProtonPIDSelection.ptMin";
+  static constexpr char PtMax[] = "cfgProtonPIDSelection.ptMax";
+  static constexpr char NSigmas[] = "cfgProtonPIDSelection.nSigmas";
+};
+struct DeuteronPIDSelectionNames {
+  static constexpr char UseIt[] = "cfgDeuteronPIDSelection.useIt";
+  static constexpr char Exclude[] = "cfgDeuteronPIDSelection.exclude";
+  static constexpr char PThreshold[] = "cfgDeuteronPIDSelection.pThreshold";
+  static constexpr char RequireTOF[] = "cfgDeuteronPIDSelection.requireTOF";
+  static constexpr char TwoDCut[] = "cfgDeuteronPIDSelection.twoDCut";
+  static constexpr char PtMin[] = "cfgDeuteronPIDSelection.ptMin";
+  static constexpr char PtMax[] = "cfgDeuteronPIDSelection.ptMax";
+  static constexpr char NSigmas[] = "cfgDeuteronPIDSelection.nSigmas";
+};
+
+/// \brief The PID selection of one species, with its systematic variants
+template <typename Names>
+struct DptDptPIDSpeciesSelection : o2::framework::ConfigurableGroup {
+  static constexpr bool IsPidSpecies = true;
+
+  o2::analysis::cutvariants::Cut<bool, o2::analysis::cutvariants::CutKind::Fixed, Names::UseIt, PidFalse> useIt;                                                           ///< include the species in the PID selection
+  o2::analysis::cutvariants::Cut<bool, o2::analysis::cutvariants::CutKind::Fixed, Names::Exclude, PidFalse> exclude;                                                       ///< the identified tracks are excluded from the analysis
+  o2::analysis::cutvariants::Cut<float, o2::analysis::cutvariants::CutKind::Fixed, Names::PThreshold, PidPThresholdDefault> pThreshold;                                    ///< momentum threshold for considering the TOF information
+  o2::analysis::cutvariants::Cut<bool, o2::analysis::cutvariants::CutKind::Fixed, Names::RequireTOF, PidTrue> requireTOF;                                                  ///< require the TOF information above the momentum threshold
+  o2::analysis::cutvariants::Cut<bool, o2::analysis::cutvariants::CutKind::Fixed, Names::TwoDCut, PidTrue> twoDCut;                                                        ///< elliptic cut on the TPC and TOF nsigmas
+  o2::analysis::cutvariants::Cut<float, o2::analysis::cutvariants::CutKind::Fixed, Names::PtMin, PidPtMinDefault> ptMin;                                                   ///< lower pT limit for the species
+  o2::analysis::cutvariants::Cut<float, o2::analysis::cutvariants::CutKind::Fixed, Names::PtMax, PidPtMaxDefault> ptMax;                                                   ///< upper pT limit for the species
+  o2::analysis::cutvariants::TableCut<o2::analysis::cutvariants::CutKind::Pid, Names::NSigmas, PidNSigmasDefault, PidNSigmasRowLabels, PidHypothesesColumnLabels> nSigmas; ///< the nsigmas windows
+
+  /// \brief Whether the species is in use, included or excluded: only meaningful once set up
+  bool inUse() const { return useIt[0]; }
+
+  /// \brief The PID configuration of the species with the given PID value; the default one for a species not in use
+  TrackSelectionPIDCfg getConfiguration(int pidValue) const
+  {
+    auto const& windows = nSigmas[inUse() ? static_cast<std::size_t>(pidValue) : 0];
+    TrackSelectionPIDCfg configuration;
+    configuration.mUseIt = useIt[0];
+    configuration.mExclude = exclude[0];
+    configuration.mPThreshold = pThreshold[0];
+    configuration.mRequireTOF = requireTOF[0];
+    configuration.m2Dcut = twoDCut[0];
+    configuration.mPtMin = ptMin[0];
+    configuration.mPtMax = ptMax[0];
+    configuration.mMinNSigmasTPC = windows[0];
+    configuration.mMaxNSigmasTPC = windows[1];
+    configuration.mMinNSigmasTOF = windows[2];
+    configuration.mMaxNSigmasTOF = windows[3];
+    return configuration;
+  }
+};
+
+/// \brief The PID selection of all the species, in species index order. Owned by dpt-dpt-filter-tracks
+struct DptDptPIDSelection : o2::framework::ConfigurableGroup {
+  DptDptPIDSpeciesSelection<ElectronPIDSelectionNames> electron;
+  DptDptPIDSpeciesSelection<MuonPIDSelectionNames> muon;
+  DptDptPIDSpeciesSelection<PionPIDSelectionNames> pion;
+  DptDptPIDSpeciesSelection<KaonPIDSelectionNames> kaon;
+  DptDptPIDSpeciesSelection<ProtonPIDSelectionNames> proton;
+  DptDptPIDSpeciesSelection<DeuteronPIDSelectionNames> deuteron;
+};
+
+/// \brief Adds to `selection` the species analysed by dpt-dpt-filter-tracks, in use and not excluded,
+/// read from its options. For the tasks which only need the analysed species
+inline void addFilterTracksAnalysedSpecies(o2::framework::InitContext& initContext, PIDSpeciesSelection& selection)
+{
+  using o2::analysis::cutvariants::parseValue;
+  DptDptPIDSelection pidSelection; /* not registered as configurables: only its option names are used */
+  o2::analysis::cutvariants::forEachSpecies(pidSelection, [&initContext, &selection](auto& species, int sp) {
+    std::string useIt = PidFalse;
+    std::string exclude = PidFalse;
+    if (o2::common::core::getTaskOptionValue(initContext, "dpt-dpt-filter-tracks", species.useIt.optionName(), useIt, false) &&
+        o2::common::core::getTaskOptionValue(initContext, "dpt-dpt-filter-tracks", species.exclude.optionName(), exclude, false)) {
+      if (parseValue<bool>(species.useIt.optionName(), useIt) && !parseValue<bool>(species.exclude.optionName(), exclude)) {
+        TrackSelectionPIDCfg configuration;
+        configuration.mUseIt = true;
+        selection.addSpecies(sp, &configuration);
+      }
+    }
+  });
+}
 
 //////////////////////////////////////////////////////////////////////////////////
 /// Event selection configuration, with the cuts with systematic variants

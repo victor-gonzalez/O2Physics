@@ -24,9 +24,14 @@
 /// multiplicity/centrality class), track quality, PID, correction (selects nothing: the consumer
 /// applies another correction set) and fixed (a single value, more is fatal).
 ///
-/// Variants change one cut at a time, except PID: all the PID cuts of the species in use advance
-/// in lockstep, the k-th PID variant taking the (k+1)-th value of every one of them. They must
-/// therefore all have the same number of values (strict rule: nothing is filled in).
+/// Variants change one cut at a time, except for tied cuts. All the PID cuts of the species in use
+/// are tied, and cuts of the same kind can be tied by declaring the same lockstep group (for example
+/// the DCAxy and DCAz limits): the k-th variant of a tied set takes the (k+1)-th value of every one
+/// of its cuts. They must therefore all have the same number of values (strict rule: nothing is
+/// filled in).
+///
+/// A cut whose value type is std::optional<int> or std::optional<float> accepts empty values:
+/// "; 120" is a default without value (not set) and one variant with the value 120.
 ///
 /// CutRegistry assigns the variant indexes at init, once the configured values are known,
 /// sorting the cuts by (kind, name). Any device that registers the same cuts with the same
@@ -44,7 +49,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <numeric>
+#include <optional>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -107,8 +115,23 @@ inline const char* kindName(CutKind kind)
   return "unknown";
 }
 
-/// Splits "a;b;c" into its tokens, trimming blanks around each of them. Empty tokens are fatal.
-inline std::vector<std::string> splitValues(std::string const& cutName, std::string const& spec, char separator = ';')
+/// Whether a value type is std::optional<...>: its values can be empty, meaning not set
+template <typename T>
+struct IsOptionalValue : std::false_type {
+};
+template <typename T>
+struct IsOptionalValue<std::optional<T>> : std::true_type {
+};
+
+/// No lockstep group: the cut varies on its own
+inline constexpr char NoLockstep[] = "";
+
+/// The name of the lockstep group of all the PID cuts
+inline constexpr char PidLockstep[] = "pid";
+
+/// Splits "a;b;c" into its tokens, trimming blanks around each of them. Empty tokens are fatal
+/// unless `allowEmpty`, as for the cuts with optional values.
+inline std::vector<std::string> splitValues(std::string const& cutName, std::string const& spec, char separator = ';', bool allowEmpty = false)
 {
   std::vector<std::string> tokens;
   std::size_t start = 0;
@@ -118,7 +141,7 @@ inline std::vector<std::string> splitValues(std::string const& cutName, std::str
     std::size_t first = token.find_first_not_of(" \t");
     std::size_t last = token.find_last_not_of(" \t");
     token = (first == std::string::npos) ? std::string{} : token.substr(first, last - first + 1);
-    if (token.empty()) {
+    if (token.empty() && !allowEmpty) {
       LOGF(fatal, "Cut %s: empty value at position %d in '%s'", cutName, static_cast<int>(tokens.size()), spec);
     }
     tokens.push_back(token);
@@ -134,7 +157,13 @@ inline std::vector<std::string> splitValues(std::string const& cutName, std::str
 template <typename T>
 T parseValue(std::string const& cutName, std::string const& token)
 {
-  if constexpr (std::is_same_v<T, std::string>) {
+  if constexpr (IsOptionalValue<T>::value) {
+    /* an empty token is a value not set */
+    if (token.empty()) {
+      return std::nullopt;
+    }
+    return parseValue<typename T::value_type>(cutName, token);
+  } else if constexpr (std::is_same_v<T, std::string>) {
     return token;
   } else if constexpr (std::is_same_v<T, bool>) {
     if (token == "true" || token == "1") {
@@ -151,7 +180,7 @@ T parseValue(std::string const& cutName, std::string const& token)
     }
     return entries;
   } else {
-    static_assert(std::is_same_v<T, int> || std::is_same_v<T, float>, "Cut values can be int, float, bool, std::string or std::vector<float>");
+    static_assert(std::is_same_v<T, int> || std::is_same_v<T, float>, "Cut values can be int, float, bool, std::string, std::vector<float>, std::optional<int> or std::optional<float>");
     T value{};
     std::size_t used = 0;
     try {
@@ -183,8 +212,9 @@ class CutRegistry
 
   static void reset() { state() = State{}; }
 
-  /// Registers a cut with its configured values (as tokens). Returns its id in the registry.
-  static int add(std::string const& name, CutKind kind, std::vector<std::string> const& tokens)
+  /// Registers a cut with its configured values (as tokens) and its lockstep group (empty: none;
+  /// the PID cuts are always in the PID group). Returns its id in the registry.
+  static int add(std::string const& name, CutKind kind, std::vector<std::string> const& tokens, std::string const& lockstep = NoLockstep)
   {
     auto& s = state();
     if (s.finalized) {
@@ -195,33 +225,52 @@ class CutRegistry
         LOGF(fatal, "Cut %s registered twice", name);
       }
     }
-    s.entries.push_back(Entry{name, kind, tokens, std::vector<int>(tokens.size(), 0)});
+    if (kind == CutKind::Pid && !lockstep.empty() && lockstep != PidLockstep) {
+      LOGF(fatal, "Cut %s: the PID cuts are tied in the PID group, lockstep group %s not allowed", name, lockstep);
+    }
+    if ((kind == CutKind::ClassEstimator || kind == CutKind::Fixed) && !lockstep.empty()) {
+      LOGF(fatal, "Cut %s: a %s cut cannot be tied to other cuts", name, kindName(kind));
+    }
+    /* a value not set (optional values) is shown as "unset" in the variant descriptions */
+    std::vector<std::string> shownTokens;
+    for (auto const& token : tokens) {
+      shownTokens.push_back(token.empty() ? std::string{"unset"} : token);
+    }
+    std::string group = (kind == CutKind::Pid) ? std::string{PidLockstep} : lockstep;
+    s.entries.push_back(Entry{name, kind, shownTokens, std::vector<int>(tokens.size(), 0), group});
     return static_cast<int>(s.entries.size()) - 1;
   }
 
-  /// Checks the PID lockstep, assigns the variant indexes and checks the capacity limits.
+  /// Checks the tied groups, assigns the variant indexes and checks the capacity limits.
   static void finalize()
   {
     auto& s = state();
-    /* PID cuts advance in lockstep: all of them must have the same number of values */
-    int nPid = 0;
-    bool lockstep = true;
-    std::string counts;
-    for (auto const& entry : s.entries) {
-      if (entry.kind == CutKind::Pid) {
-        int n = static_cast<int>(entry.tokens.size());
-        counts += (counts.empty() ? "" : ", ") + entry.name + ": " + std::to_string(n);
-        if (nPid == 0) {
-          nPid = n;
-        } else if (n != nPid) {
-          lockstep = false;
-        }
+    /* the cuts of a tied group advance in lockstep: same kind and same number of values */
+    std::map<std::string, std::vector<int>> groups;
+    for (std::size_t i = 0; i < s.entries.size(); ++i) {
+      if (!s.entries[i].group.empty()) {
+        groups[s.entries[i].group].push_back(static_cast<int>(i));
       }
     }
-    if (!lockstep) {
-      LOGF(fatal, "All PID cuts of the species in use must have the same number of values. Values per PID cut: %s", counts);
+    for (auto const& [group, members] : groups) {
+      std::string counts;
+      bool sameCount = true;
+      for (const auto& i : members) {
+        auto const& entry = s.entries[i];
+        counts += (counts.empty() ? "" : ", ") + entry.name + ": " + std::to_string(entry.tokens.size());
+        sameCount = sameCount && (entry.tokens.size() == s.entries[members[0]].tokens.size());
+        if (entry.kind != s.entries[members[0]].kind) {
+          LOGF(fatal, "Cuts %s and %s of the lockstep group %s are of different kinds", entry.name, s.entries[members[0]].name, group);
+        }
+      }
+      if (!sameCount) {
+        if (group == PidLockstep) {
+          LOGF(fatal, "All PID cuts of the species in use must have the same number of values. Values per PID cut: %s", counts);
+        }
+        LOGF(fatal, "All cuts of the lockstep group %s must have the same number of values. Values per cut: %s", group, counts);
+      }
     }
-    s.nPidValues = (nPid == 0) ? 1 : nPid;
+    s.nPidValues = groups.contains(PidLockstep) ? static_cast<int>(s.entries[groups[PidLockstep][0]].tokens.size()) : 1;
 
     /* canonical order, independent of the declaration order: by kind, then by name */
     std::vector<int> order(s.entries.size());
@@ -272,32 +321,38 @@ class CutRegistry
 
     int nQualityFlags = 0;
     newVariant("default", "default", CutKind::Collision, 0); // index 0, the default selection
+    std::set<std::string> doneGroups;
     for (const auto& i : order) {
       auto& entry = s.entries[i];
-      if (entry.kind == CutKind::Pid) {
-        continue;
-      }
-      for (std::size_t k = 1; k < entry.tokens.size(); ++k) {
-        entry.variantIndex[k] = newVariant(entry.tag + "_" + std::to_string(k), entry.name + "[" + std::to_string(k) + "]=" + entry.tokens[k], entry.kind, 0);
-        if (entry.kind == CutKind::TrackQuality) {
-          s.flagOfVariant[entry.variantIndex[k]] = ++nQualityFlags;
+      if (entry.group.empty()) {
+        /* a cut on its own: one variant per non-default value */
+        for (std::size_t k = 1; k < entry.tokens.size(); ++k) {
+          entry.variantIndex[k] = newVariant(entry.tag + "_" + std::to_string(k), entry.name + "[" + std::to_string(k) + "]=" + entry.tokens[k], entry.kind, 0);
+          if (entry.kind == CutKind::TrackQuality) {
+            s.flagOfVariant[entry.variantIndex[k]] = ++nQualityFlags;
+          }
+          if (entry.kind == CutKind::ClassEstimator) {
+            s.classFieldOfVariant[entry.variantIndex[k]] = static_cast<int>(k);
+          }
         }
-        if (entry.kind == CutKind::ClassEstimator) {
-          s.classFieldOfVariant[entry.variantIndex[k]] = static_cast<int>(k);
-        }
-      }
-    }
-    for (int k = 1; k < s.nPidValues; ++k) {
-      std::string description = "pid[" + std::to_string(k) + "]:";
-      for (const auto& i : order) {
-        if (s.entries[i].kind == CutKind::Pid) {
-          description += " " + s.entries[i].name + "=" + s.entries[i].tokens[k];
-        }
-      }
-      int index = newVariant("pid_" + std::to_string(k), description, CutKind::Pid, k);
-      for (auto& entry : s.entries) {
-        if (entry.kind == CutKind::Pid) {
-          entry.variantIndex[k] = index;
+      } else if (doneGroups.insert(entry.group).second) {
+        /* a tied group, at the place of its first cut: one variant per non-default value, shared by all its cuts */
+        auto const& members = groups[entry.group];
+        for (std::size_t k = 1; k < entry.tokens.size(); ++k) {
+          std::string description = entry.group + "[" + std::to_string(k) + "]:";
+          for (const auto& m : order) {
+            if (s.entries[m].group == entry.group) {
+              description += " " + s.entries[m].name + "=" + s.entries[m].tokens[k];
+            }
+          }
+          int pidValue = (entry.kind == CutKind::Pid) ? static_cast<int>(k) : 0;
+          int index = newVariant(sanitize(lastComponent(entry.group)) + "_" + std::to_string(k), description, entry.kind, pidValue);
+          if (entry.kind == CutKind::TrackQuality) {
+            s.flagOfVariant[index] = ++nQualityFlags;
+          }
+          for (const auto& m : members) {
+            s.entries[m].variantIndex[k] = index;
+          }
         }
       }
     }
@@ -336,9 +391,25 @@ class CutRegistry
   /// other cut passes at its default. So, with F the cuts failing their default:
   /// |F| >= 2 -> nothing; |F| == 1 -> only the passing variants of that cut; |F| == 0 -> the default
   /// and the passing variants of every cut.
-  static uint64_t combine(std::vector<std::pair<int, uint64_t>> const& results)
+  /// The cuts of a tied group count as one cut: a value passes if it passes for all of them, so
+  /// the results of all the cuts of a group have to be given.
+  static uint64_t combine(std::vector<std::pair<int, uint64_t>> const& cutResults)
   {
     auto const& s = state();
+    /* one result per cut on its own and per tied group */
+    std::vector<std::pair<int, uint64_t>> results;
+    std::map<std::string, std::size_t> groupSlot;
+    for (auto const& [id, mask] : cutResults) {
+      auto const& group = s.entries[id].group;
+      if (group.empty()) {
+        results.emplace_back(id, mask);
+      } else if (auto slot = groupSlot.find(group); slot == groupSlot.end()) {
+        groupSlot[group] = results.size();
+        results.emplace_back(id, mask);
+      } else {
+        results[slot->second].second &= mask;
+      }
+    }
     int nFailing = 0;
     int failing = -1;
     for (auto const& [id, mask] : results) {
@@ -369,11 +440,16 @@ class CutRegistry
   /// correction variants follow the default event selection.
   static uint64_t collisionVariants(std::vector<std::pair<int, uint64_t>> const& eventResults)
   {
-    uint64_t accepted = combine(eventResults);
-    if (accepted & 1) {
-      accepted |= kindMask(CutKind::TrackQuality) | kindMask(CutKind::Pid) | kindMask(CutKind::Correction);
-    }
-    return accepted;
+    return expandCollisionVariants(combine(eventResults));
+  }
+
+  /// From the mask of the collision-only variants to the acceptance in every variant: the track-quality,
+  /// PID and correction variants follow the default event selection. A consumer whose registry also holds
+  /// the track cuts reads with it the collision word written by a device that registered only the event
+  /// cuts: the collision-only variants come first in both registries, at the same indexes.
+  static uint64_t expandCollisionVariants(uint64_t collisionOnlyMask)
+  {
+    return (collisionOnlyMask & 1) ? (collisionOnlyMask | kindMask(CutKind::TrackQuality) | kindMask(CutKind::Pid) | kindMask(CutKind::Correction)) : collisionOnlyMask;
   }
 
   /// Track acceptance per variant: track-quality variants from the quality cuts; collision-only,
@@ -437,6 +513,7 @@ class CutRegistry
     CutKind kind;
     std::vector<std::string> tokens;
     std::vector<int> variantIndex; ///< variant index of each value; 0 for the default value
+    std::string group = "";        ///< tied group: empty for a cut on its own, "pid" for the PID cuts
     std::string tag = "";          ///< short identifying name, assigned at finalize
   };
   struct State {
@@ -465,7 +542,8 @@ class CutRegistry
 /// functions, no second base class): DPL finds the group members by brace-initialization counting.
 /// `Name` must be the full option path: the prefixes of enclosing groups are not prepended.
 /// `Length` (vector-valued cuts only): required number of entries of every value; 0 = not checked.
-template <typename T, CutKind Kind, auto& Name, auto& Default, std::size_t Length = 0>
+/// `Lockstep`: the lockstep group the cut is tied to, NoLockstep (default) for a cut on its own.
+template <typename T, CutKind Kind, auto& Name, auto& Default, std::size_t Length = 0, auto& Lockstep = NoLockstep>
 struct Cut : o2::framework::ConfigurableGroup {
   static constexpr bool IsCutWithVariants = true;
   using OptionType = std::string;
@@ -483,7 +561,7 @@ struct Cut : o2::framework::ConfigurableGroup {
   /// Fixed cuts accept a single value and are never registered: they have no variants.
   void setup(std::string const& spec, bool registerIt = true)
   {
-    auto tokens = splitValues(Name, spec);
+    auto tokens = splitValues(Name, spec, ';', IsOptionalValue<T>::value);
     if (Kind == CutKind::Fixed && tokens.size() > 1) {
       LOGF(fatal, "Cut %s is fixed: it takes a single value, %d given in '%s'", Name, static_cast<int>(tokens.size()), spec);
     }
@@ -491,12 +569,13 @@ struct Cut : o2::framework::ConfigurableGroup {
     for (auto const& token : tokens) {
       parsed.push_back(parseValue<T>(Name, token));
       if constexpr (Length > 0) {
+        static_assert(std::is_same_v<T, std::vector<float>>, "Only vector-valued cuts have a length");
         if (parsed.back().size() != Length) {
           LOGF(fatal, "Cut %s: value '%s' has %d entries, %d required", Name, token, static_cast<int>(parsed.back().size()), static_cast<int>(Length));
         }
       }
     }
-    registryId = (Kind != CutKind::Fixed && registerIt) ? CutRegistry::add(Name, Kind, tokens) : -1;
+    registryId = (Kind != CutKind::Fixed && registerIt) ? CutRegistry::add(Name, Kind, tokens, Lockstep) : -1;
   }
 
   std::size_t size() const { return parsed.size(); }
@@ -563,7 +642,9 @@ struct TableCut : o2::framework::ConfigurableGroup {
     if (configuredTable.rows() != nRows || configuredTable.cols() != nColumns) {
       LOGF(fatal, "Cut %s: the table is %dx%d, %dx%d required", Name, static_cast<int>(configuredTable.rows()), static_cast<int>(configuredTable.cols()), static_cast<int>(nRows), static_cast<int>(nColumns));
     }
-    if (configuredTable.getLabelsRows() != RowLabels || configuredTable.getLabelsCols() != ColumnLabels) {
+    /* a table configured without labels (as Hyperloop stores them) takes the ones of the code */
+    bool withLabels = !configuredTable.getLabelsRows().empty() || !configuredTable.getLabelsCols().empty();
+    if (withLabels && (configuredTable.getLabelsRows() != RowLabels || configuredTable.getLabelsCols() != ColumnLabels)) {
       LOGF(fatal, "Cut %s: the row or column labels of the table differ from the ones of the code", Name);
     }
     int nValues = -1;
@@ -717,6 +798,30 @@ struct TrackWord {
     return 0; // accepted in no variant
   }
 
+  /// The same species code and acceptance in every variant: the generator level, where neither the
+  /// track quality nor the PID applies. The species code goes in every species nibble in use and every
+  /// accept flag is set, so the word is read the same way as a reconstructed track word.
+  /// `speciesCode` 0 (not accepted) gives the word 0.
+  static uint64_t encodeIdentical(int speciesCode, bool negative)
+  {
+    if (speciesCode == 0) {
+      return 0;
+    }
+    uint64_t word = 0;
+    for (int k = 0; k < CutRegistry::nPidValues(); ++k) {
+      word |= (static_cast<uint64_t>(speciesCode) & CutRegistry::FieldMask) << (CutRegistry::FieldBits * k);
+    }
+    for (int v = 0; v < CutRegistry::nVariants(); ++v) {
+      if (v == 0 || CutRegistry::variantKind(v) == CutKind::TrackQuality) {
+        word |= uint64_t{1} << (FlagsShift + CutRegistry::flagOfVariant(v));
+      }
+    }
+    if (negative) {
+      word |= uint64_t{1} << SignBit;
+    }
+    return word;
+  }
+
   /// Species code of the track in variant v; 0 = rejected in that variant
   static int speciesCode(uint64_t word, int variant)
   {
@@ -775,7 +880,18 @@ void setupGroup(Source& source, Group& group)
                                               group);
 }
 
-/// Registers all the cuts of the given groups and assigns the variant indexes.
+/// Sets up one argument of setupCuts: a cut given on its own, or a group of cuts
+template <typename Source, typename GroupOrCut>
+void setupGroupOrCut(Source& source, GroupOrCut& groupOrCut)
+{
+  if constexpr (requires { GroupOrCut::IsCutWithVariants; }) {
+    groupOrCut.setup(source(groupOrCut));
+  } else {
+    setupGroup(source, groupOrCut);
+  }
+}
+
+/// Registers all the cuts of the given groups, or cuts given on their own, and assigns the variant indexes.
 /// `source(cut)` returns the configured option of a cut, of type `cut.OptionType`
 /// (std::string for Cut, LabeledArray<std::string> for TableCut): the cut's own configurable in the
 /// device that owns it, the owning device's option (getTaskOptionValue) in the others.
@@ -783,7 +899,7 @@ template <typename Source, typename... Groups>
 void setupCuts(Source&& source, Groups&... groups)
 {
   CutRegistry::reset();
-  (setupGroup(source, groups), ...);
+  (setupGroupOrCut(source, groups), ...);
   CutRegistry::finalize();
 }
 
